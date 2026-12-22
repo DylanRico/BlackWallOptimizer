@@ -64,7 +64,8 @@ namespace Blackwall
         {
             try
             {
-                using (var cert = new System.Security.Cryptography.X509Certificates.X509Certificate2(System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path)))
+                using (var signed = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path))
+                using (var cert = new System.Security.Cryptography.X509Certificates.X509Certificate2(signed))
                     return cert.GetNameInfo(System.Security.Cryptography.X509Certificates.X509NameType.SimpleName, false);
             }
             catch (System.Security.Cryptography.CryptographicException) { return null; }
@@ -77,7 +78,7 @@ namespace Blackwall
             try
             {
                 Marshal.StructureToPtr(file, filePtr, false);
-                var data = new TrustData { cbStruct = (uint)Marshal.SizeOf(typeof(TrustData)), dwUIChoice = 2 /* no UI */, dwUnionChoice = 1 /* file */, pFile = filePtr };
+                var data = new TrustData { cbStruct = (uint)Marshal.SizeOf(typeof(TrustData)), fdwRevocationChecks = 1 /* WTD_REVOKE_WHOLECHAIN */, dwUIChoice = 2 /* no UI */, dwUnionChoice = 1 /* file */, pFile = filePtr };
                 return WinVerifyTrust(new IntPtr(-1), new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE") /* GENERIC_VERIFY_V2 */, ref data) == 0;
             }
             finally { Marshal.DestroyStructure(filePtr, typeof(TrustFile)); Marshal.FreeHGlobal(filePtr); }
@@ -209,8 +210,7 @@ namespace Blackwall
         [STAThread]
         public static void Main(string[] args)
         {
-            // Habilitar TLS 1.2 y TLS 1.3 para descargas HTTPS en cualquier instalación de Windows 10/11
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
+            ConfigureTls();
             if (args.Length > 0 && args[0] == "--ota-install") { Environment.ExitCode = OtaInstaller.Run(args); return; }
             if (args.Length > 0 && args[0] == "--ota-prepared") { Environment.ExitCode = OtaInstaller.RunPrepared(args); return; }
             if (args.Length == 0 || args[0] != "--ota-health")
@@ -221,12 +221,7 @@ namespace Blackwall
                     MessageBox.Show(recovery, "Blackwall · actualización", MessageBoxButton.OK, MessageBoxImage.Warning);
                     if (recovery.StartsWith("Se recuperó", StringComparison.Ordinal)) return;
                 }
-            }
-            bool updateOnly = IsUpdateHelper(args);
-            if (updateOnly && OtaProtocol.Elevated())
-            {
-                MessageBox.Show("El actualizador necesita una sesión normal de Windows. Abre el Explorador sin Administrador y vuelve a intentarlo.", "Blackwall", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
+                OtaInstaller.CleanOrphanStages();
             }
             if (!OtaProtocol.Elevated() && RequiresElevation(args))
             {
@@ -238,8 +233,6 @@ namespace Blackwall
             Application app = new Application();
             InstallCrashReporting(app);
             MainWindow win = new MainWindow();
-            win.UpdateOnly = updateOnly;
-            if (updateOnly) { win.RequestedUpdateVersion = args[1]; win.RequestedUpdateHash = args[2]; win.Opacity = 0; win.ShowInTaskbar = false; }
             win.Loaded += (s, e) =>
             {
                 if (args.Length == 2 && args[0] == "--ota-rollback")
@@ -256,13 +249,14 @@ namespace Blackwall
                     if (args.Length == 3 && args[0] == "--ota-health" && !OtaProtocol.Elevated())
                     {
                         string result = Path.Combine(OtaInstaller.CheckStage(args[1]), "result.txt");
-                        for (int attempt = 0; attempt < 300 && !File.Exists(result); attempt++) await Task.Delay(100);
-                        if (win.IsVisible && File.Exists(result) && File.ReadAllText(result).StartsWith("OK:", StringComparison.Ordinal))
+                        string signal = null;
+                        for (int attempt = 0; attempt < 300 && (signal = OtaInstaller.TryReadSignal(result)) == null; attempt++) await Task.Delay(100);
+                        if (win.IsVisible && signal != null && signal.StartsWith("OK:", StringComparison.Ordinal))
                         {
                             for (int attempt = 0; attempt < 10; attempt++)
                             {
                                 bool retry = false;
-                                try { OtaInstaller.CleanStage(args[1]); break; } catch (IOException) { retry = true; } catch { break; }
+                                try { OtaInstaller.CleanStage(args[1]); break; } catch (IOException) { retry = true; } catch (UnauthorizedAccessException) { retry = true; } catch { break; }
                                 if (retry) await Task.Delay(200);
                             }
                             win.RelaunchAsAdministrator();
@@ -310,15 +304,35 @@ namespace Blackwall
             }));
         }
 
-        internal static bool IsUpdateHelper(string[] args)
+        // Habilitar TLS 1.2 y TLS 1.3 (12288 = 0x3000) con fallback seguro a TLS 1.2 en Windows/.NET que no soporten TLS 1.3.
+        internal static void ConfigureTls()
         {
-            Version version;
-            return args.Length == 3 && args[0] == "--ota-update" && Version.TryParse(args[1], out version) && Regex.IsMatch(args[1], @"^\d+\.\d+\.\d+$") && Regex.IsMatch(args[2], "^[a-f0-9]{64}$");
+            ConfigureTls(protocol => { ServicePointManager.SecurityProtocol = protocol; });
+        }
+
+        internal static SecurityProtocolType ConfigureTls(Action<SecurityProtocolType> setter)
+        {
+            SecurityProtocolType tls13And12 = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
+            try
+            {
+                setter(tls13And12);
+                return tls13And12;
+            }
+            catch (NotSupportedException)
+            {
+                setter(SecurityProtocolType.Tls12);
+                return SecurityProtocolType.Tls12;
+            }
+            catch (ArgumentException)
+            {
+                setter(SecurityProtocolType.Tls12);
+                return SecurityProtocolType.Tls12;
+            }
         }
 
         internal static bool RequiresElevation(string[] args)
         {
-            return !IsUpdateHelper(args) && !(args.Length == 3 && args[0] == "--ota-health" && Regex.IsMatch(args[2], "^[a-f0-9]{32}$"));
+            return !(args.Length == 3 && args[0] == "--ota-health" && Regex.IsMatch(args[2], "^[a-f0-9]{32}$"));
         }
 
         internal static void LaunchUnelevated(string file, string arguments)
@@ -351,6 +365,9 @@ namespace Blackwall
         }
         private double _targetOffset;
         private bool _scrolling;
+        private readonly Stopwatch _lastOffsetChange = new Stopwatch();
+        internal bool IsScrolling { get { return _scrolling || _directPending || (_lastOffsetChange.IsRunning && _lastOffsetChange.ElapsedMilliseconds < 140); } }
+        internal event Action OffsetChanged;
         private bool _directPending;
         private readonly Stopwatch _scrollClock = new Stopwatch();
         private double _lastFrameMilliseconds;
@@ -443,6 +460,12 @@ namespace Blackwall
 
         protected override void OnScrollChanged(ScrollChangedEventArgs e)
         {
+            if (e.VerticalChange != 0 || e.HorizontalChange != 0)
+            {
+                bool started = !_lastOffsetChange.IsRunning || _lastOffsetChange.ElapsedMilliseconds >= 140;
+                _lastOffsetChange.Restart();
+                if (started && OffsetChanged != null) OffsetChanged();
+            }
             if (_directPending && Math.Abs(VerticalOffset - _targetOffset) < 0.001) _directPending = false;
             base.OnScrollChanged(e);
         }
@@ -571,6 +594,8 @@ namespace Blackwall
         public static void SetExpanded(UIElement element, bool value) { element.SetValue(ExpandedProperty, value); }
         public static bool GetExpanded(UIElement element) { return (bool)element.GetValue(ExpandedProperty); }
         public int Columns { get; set; }
+        private int _maxColumns = 4;
+        public int MaxColumns { get { return _maxColumns; } set { _maxColumns = Math.Max(1, value); } }
         private double[] _rowHeights = new double[0];
         private double[] _baseHeights = new double[0];
         private readonly List<UIElement> _layoutChildren = new List<UIElement>();
@@ -579,7 +604,7 @@ namespace Blackwall
             double width = double.IsInfinity(available.Width) ? 310 * Math.Max(1, Columns) : available.Width;
             _layoutChildren.Clear();
             foreach (UIElement child in Children) if (child.Visibility != Visibility.Collapsed) _layoutChildren.Add(child);
-            Columns = Math.Max(1, Math.Min(Math.Max(1, _layoutChildren.Count), Math.Min(4, (int)(width / 310))));
+            Columns = Math.Max(1, Math.Min(Math.Max(1, _layoutChildren.Count), Math.Min(_maxColumns, (int)(width / 310))));
             int rows = (_layoutChildren.Count + Columns - 1) / Columns;
             if (_rowHeights.Length != rows) { _rowHeights = new double[rows]; _baseHeights = new double[rows]; }
             else { Array.Clear(_rowHeights, 0, rows); Array.Clear(_baseHeights, 0, rows); }
@@ -608,60 +633,181 @@ namespace Blackwall
         }
     }
 
-    // One bounded drawing surface for the entire background; never participates in hit testing.
-    // WPF's render thread tessellates every anti-aliased stroke on the CPU each frame (~40 ms for this mesh), so the
-    // mesh is rasterised here, at the screen's real pixel resolution, into one bitmap that WPF only has to upload.
-    // Only the area covered by this frame and the previous one is cleared and uploaded.
+    // One bounded GPU-accelerated plasma & starfield surface; never participates in hit testing.
+    // Uses a single retained DrawingVisual with pre-frozen layered plasma Pens (batched via StreamGeometry)
+    // and pre-rendered 64x64 frozen plasma-star GPU textures: zero per-frame WritePixels bus copies,
+    // native infinite-resolution anti-aliasing at any DPI, and adaptive cadence for idle vs moving cursor.
     public class GraphiteNetwork : FrameworkElement
     {
         private const int Count = 90;
+        private const int Buckets = 4;
         private const double LinkDistance = 165, PointerReach = 240, PointerPush = 150;
         private readonly Point[] _points = new Point[Count];
         private readonly Vector[] _velocities = new Vector[Count];
         private readonly Point[] _positions = new Point[Count];
         private readonly Stopwatch _clock = new Stopwatch();
+        private readonly DrawingVisual _visual = new DrawingVisual();
         private double _previous;
+        private readonly int _tier, _linkLimit, _targetFps;
+        private int _fps, _vsyncSkip, _slowFrames, _fastFrames;
+        private double _twinkleTime;
+        private readonly int[] _cellNext = new int[Count];
+        private readonly byte[] _links = new byte[Count];
+        private int[] _cellHead;
+        private static readonly double[] SinLut = new double[256], FadeLut = new double[256];
+        private static readonly WriteableBitmap[] NightOrbs = new WriteableBitmap[3], DayOrbs = new WriteableBitmap[3];
+        private static readonly Pen[] NightAura = new Pen[Buckets], NightMid = new Pen[Buckets], NightCore = new Pen[Buckets];
+        private static readonly Pen[] DayAura = new Pen[Buckets], DayMid = new Pen[Buckets], DayCore = new Pen[Buckets];
+        private static readonly double[] OrbRadii = new[] { 9.5, 16.0, 24.0 };
+
+        static GraphiteNetwork()
+        {
+            for (int i = 0; i < 256; i++)
+            {
+                SinLut[i] = .74 + .26 * Math.Sin(i * Math.PI / 128);
+                FadeLut[i] = Math.Pow(1 - Math.Sqrt(i / 255.0), .65);
+            }
+            for (int m = 0; m < 3; m++)
+            {
+                NightOrbs[m] = BuildPlasmaOrb(m, true);
+                DayOrbs[m] = BuildPlasmaOrb(m, false);
+            }
+            for (int b = 0; b < Buckets; b++)
+            {
+                double t = (b + 1.0) / Buckets;
+                NightAura[b] = MakeFrozenPen(Color.FromArgb((byte)(t * 54), 226, 44, 78), 10.5);
+                NightMid[b] = MakeFrozenPen(Color.FromArgb((byte)(t * 165), 255, 98, 118), 3.4);
+                NightCore[b] = MakeFrozenPen(Color.FromArgb((byte)(t * 244), 255, 248, 244), 1.15);
+
+                DayAura[b] = MakeFrozenPen(Color.FromArgb((byte)(t * 42), 143, 24, 40), 8.0);
+                DayMid[b] = MakeFrozenPen(Color.FromArgb((byte)(t * 115), 148, 44, 52), 2.6);
+                DayCore[b] = MakeFrozenPen(Color.FromArgb((byte)(t * 188), 48, 34, 44), 1.0);
+            }
+        }
+
+        private static Pen MakeFrozenPen(Color color, double thickness)
+        {
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            var pen = new Pen(brush, thickness) { StartLineCap = PenLineCap.Flat, EndLineCap = PenLineCap.Flat, LineJoin = PenLineJoin.Bevel };
+            pen.Freeze();
+            return pen;
+        }
+
+        private static WriteableBitmap BuildPlasmaOrb(int mag, bool dark)
+        {
+            const int size = 64;
+            const double half = (size - 1) * 0.5;
+            var pixels = new int[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                double dy = (y - half) / half;
+                for (int x = 0; x < size; x++)
+                {
+                    double dx = (x - half) / half;
+                    double r2 = dx * dx + dy * dy;
+                    if (r2 > 1.0) continue;
+                    double r = Math.Sqrt(r2);
+                    double edge = 1.0 - r;
+                    double edgeFade = edge * edge;
+                    // Layered plasma energy sphere: incandescent core + electric plasma ring + smooth 4-point diffraction flares.
+                    double core = Math.Exp(-r2 * (mag == 0 ? 44.0 : mag == 1 ? 28.0 : 20.0));
+                    double plasma = (mag == 0 ? .36 : mag == 1 ? .52 : .64) * Math.Exp(-r2 * (mag == 0 ? 11.0 : 6.2)) * edgeFade;
+                    double ax = Math.Abs(dx), ay = Math.Abs(dy);
+                    double spikeH = Math.Exp(-ay * (mag == 2 ? 22.0 : 26.0)) * Math.Exp(-ax * (mag == 2 ? 3.2 : 4.6));
+                    double spikeV = Math.Exp(-ax * (mag == 2 ? 22.0 : 26.0)) * Math.Exp(-ay * (mag == 2 ? 3.2 : 4.6));
+                    double flare = (mag == 0 ? .24 : mag == 1 ? .56 : .78) * Math.Max(spikeH, spikeV) * edgeFade;
+                    double diag = mag == 2 ? .24 * Math.Exp(-Math.Abs(ax - ay) * 20.0) * Math.Exp(-r * 5.2) * edgeFade : 0;
+
+                    double alpha = Math.Min(1.0, core + plasma + flare + diag);
+                    if (alpha < 0.004) continue;
+
+                    double cr, cg, cb;
+                    if (dark)
+                    {
+                        // White-hot core blending smoothly into rose-coral & electric crimson plasma aura.
+                        double hot = Math.Min(1.0, core * 1.35 + flare * 0.65);
+                        double warm = Math.Min(1.0, (1.0 - hot) * (mag == 0 ? 0.35 : 0.72));
+                        double deep = Math.Max(0.0, 1.0 - hot - warm);
+                        cr = hot * 255.0 + warm * 255.0 + deep * 226.0;
+                        cg = hot * 252.0 + warm * 145.0 + deep * 54.0;
+                        cb = hot * 255.0 + warm * 140.0 + deep * 88.0;
+                    }
+                    else
+                    {
+                        double hot = Math.Min(1.0, core * 1.15);
+                        cr = hot * 36.0 + (1.0 - hot) * 143.0;
+                        cg = hot * 48.0 + (1.0 - hot) * 32.0;
+                        cb = hot * 62.0 + (1.0 - hot) * 48.0;
+                    }
+                    int a = Math.Min(255, Math.Max(0, (int)(alpha * 255.0)));
+                    int pr = Math.Min(a, (int)(cr * a / 255.0));
+                    int pg = Math.Min(a, (int)(cg * a / 255.0));
+                    int pb = Math.Min(a, (int)(cb * a / 255.0));
+                    pixels[y * size + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+            }
+            var bmp = new WriteableBitmap(size, size, 96, 96, PixelFormats.Pbgra32, null);
+            bmp.WritePixels(new Int32Rect(0, 0, size, size), pixels, size * 4, 0);
+            bmp.Freeze();
+            return bmp;
+        }
+
         private bool _running;
-        private bool _skipFrame;
+        internal Func<bool> IsScrollActive;
         private bool _dormant; // frame loop detached after IdleSeconds without the cursor; the last frame stays on screen
-        private const double IdleSeconds = 12;
+        private const double IdleSeconds = 8;
         private double _lastPointerMove = -1;
         private TimeSpan _lastRendering = TimeSpan.MinValue;
         private Point? _pointer;
         private Point _visualPointer;
         private double _pointerStrength;
         private bool _dark = true;
-        private WriteableBitmap _bitmap;
-        private int[] _buffer;
-        private int _width, _height;
-        private Int32Rect _drawn = Int32Rect.Empty;
+        private int _drawnLinks;
         public bool Running { get { return _running; } }
         public bool PointerActive { get { return _pointer.HasValue; } }
         public bool Dark { get { return _dark; } set { _dark = value; Redraw(); } }
-        public GraphiteNetwork()
+        protected override int VisualChildrenCount { get { return 1; } }
+        protected override Visual GetVisualChild(int index) { if (index != 0) throw new ArgumentOutOfRangeException("index"); return _visual; }
+
+        public GraphiteNetwork() : this(RenderCapability.Tier >> 16) { }
+        internal GraphiteNetwork(int tier)
         {
+            _tier = tier;
+            _targetFps = tier == 2 ? 60 : tier == 1 ? 20 : 0;
+            _fps = _targetFps;
+            _linkLimit = tier == 1 ? 3 : 4;
             IsHitTestVisible = false; ClipToBounds = true;
+            RenderOptions.SetBitmapScalingMode(_visual, BitmapScalingMode.Linear);
+            AddVisualChild(_visual);
             var random = new Random(7319);
             for (int i = 0; i < Count; i++)
             {
                 _points[i] = new Point(random.NextDouble(), random.NextDouble());
-                _velocities[i] = new Vector((random.NextDouble() - .5) * .05, (random.NextDouble() - .5) * .05);
+                _velocities[i] = new Vector((random.NextDouble() - .5) * .04, (random.NextDouble() - .5) * .04);
             }
             Unloaded += (s, e) => SetRunning(false);
         }
+
         public void SetPointer(Point? point)
         {
+            if (_tier == 0 || (!point.HasValue && !_pointer.HasValue && _pointerStrength == 0)) return;
+            bool moved = !point.HasValue || !_pointer.HasValue || (_pointer.Value - point.Value).LengthSquared > 0.25;
             if (point.HasValue && !_pointer.HasValue && _pointerStrength < .01) _visualPointer = point.Value;
             _pointer = point;
-            _lastPointerMove = _clock.Elapsed.TotalSeconds;
-            if (_running && _dormant) { _dormant = false; _previous = _clock.Elapsed.TotalSeconds; CompositionTarget.Rendering += OnFrame; }
+            double now = _clock.Elapsed.TotalSeconds;
+            if (moved) _lastPointerMove = now;
+            if (_running && _dormant) { _dormant = false; _previous = now; if (!moved) _lastPointerMove = now - .7; CompositionTarget.Rendering += OnFrame; }
             if (!Running) { if (point.HasValue) _visualPointer = point.Value; _pointerStrength = point.HasValue ? 1 : 0; Redraw(); }
         }
+
         public void SetRunning(bool running)
         {
+            if (_tier == 0) return;
             if (running && !_running)
             {
                 _running = true; _dormant = false; _clock.Restart(); _previous = 0; _lastPointerMove = 0; _lastRendering = TimeSpan.MinValue;
+                _vsyncSkip = 0; _slowFrames = 0; _fastFrames = 0; _fps = _targetFps;
                 CompositionTarget.Rendering += OnFrame;
             }
             else if (!running && _running)
@@ -670,20 +816,26 @@ namespace Blackwall
                 _pointer = null; _pointerStrength = 0; Redraw();
             }
         }
-        // Runs once per displayed frame (vsync) at render priority: mouse input can no longer starve it.
+
+        // Runs on vsync: full native refresh while cursor is active, half cadence while idle, sleeps after IdleSeconds.
         private void OnFrame(object sender, EventArgs e)
         {
+            if (!_running) return;
             var frame = e as RenderingEventArgs;
             if (frame != null) { if (frame.RenderingTime == _lastRendering) return; _lastRendering = frame.RenderingTime; }
+            if (IsScrollActive != null && IsScrollActive()) return;
             double elapsed = _clock.Elapsed.TotalSeconds;
-            // Full display rate while the cursor interacts; half rate for the slow idle drift (indistinguishable, half the work).
-            bool interacting = elapsed - _lastPointerMove < .5 || Math.Abs((_pointer.HasValue ? 1 : 0) - _pointerStrength) > .02;
-            // An optimizer must not spend CPU on decoration nobody is touching: sleep until the cursor moves again.
+            bool interacting = elapsed - _lastPointerMove < .6 || Math.Abs((_pointer.HasValue ? 1 : 0) - _pointerStrength) > .02;
             if (!interacting && elapsed - _lastPointerMove > IdleSeconds) { CompositionTarget.Rendering -= OnFrame; _dormant = true; return; }
-            _skipFrame = !interacting && !_skipFrame;
-            if (_skipFrame) return;
+            // Full smooth vsync when interacting; exact every-2nd-vsync while idle (~25-30 FPS) for smooth drift at ~7% single-core CPU.
+            int effectiveFps = interacting ? _fps : Math.Min(_fps, 30);
+            int step = effectiveFps >= 60 ? 1 : effectiveFps >= 30 ? 2 : effectiveFps >= 20 ? 3 : 4;
+            if (step > 1 && ++_vsyncSkip < step) return;
+            _vsyncSkip = 0;
+
             double dt = Math.Min(.05, Math.Max(0, elapsed - _previous)); _previous = elapsed;
-            double blend = 1 - Math.Exp(-dt / .07); // the cursor halo follows within ~0.2 s instead of trailing behind
+            _twinkleTime += dt;
+            double blend = 1 - Math.Exp(-dt / .06);
             _pointerStrength += ((_pointer.HasValue ? 1 : 0) - _pointerStrength) * blend;
             if (_pointer.HasValue) _visualPointer += (_pointer.Value - _visualPointer) * blend;
             for (int i = 0; i < Count; i++)
@@ -695,125 +847,144 @@ namespace Blackwall
             }
             Redraw();
         }
+
         protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo) { base.OnRenderSizeChanged(sizeInfo); Redraw(); }
-        protected override void OnRender(DrawingContext drawing)
-        {
-            if (_bitmap != null) drawing.DrawImage(_bitmap, new Rect(0, 0, ActualWidth, ActualHeight));
-        }
 
         private void Redraw()
         {
             double width = ActualWidth, height = ActualHeight;
             if (width <= 0 || height <= 0) return;
-            var source = PresentationSource.FromVisual(this);
-            double scale = source != null && source.CompositionTarget != null ? source.CompositionTarget.TransformToDevice.M11 : 1;
-            int bw = Math.Max(1, (int)Math.Round(width * scale)), bh = Math.Max(1, (int)Math.Round(height * scale));
-            bool resized = _bitmap == null || bw != _width || bh != _height;
-            if (resized)
-            {
-                _width = bw; _height = bh; _buffer = new int[bw * bh];
-                _bitmap = new WriteableBitmap(bw, bh, 96 * scale, 96 * scale, PixelFormats.Pbgra32, null);
-                _drawn = new Int32Rect(0, 0, bw, bh);
-            }
-            double sx = bw / width, sy = bh / height;
+            long start = Stopwatch.GetTimestamp();
+            int columns = (int)(width / LinkDistance) + 3, cells = columns * ((int)(height / LinkDistance) + 3);
+            if (_cellHead == null || _cellHead.Length < cells) _cellHead = new int[cells];
+            Array.Clear(_cellHead, 0, cells);
+            Array.Clear(_links, 0, Count);
+
             bool pointer = _pointerStrength > .01;
-            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
             for (int i = 0; i < Count; i++)
             {
                 Point p = new Point(_points[i].X * width, _points[i].Y * height);
                 if (pointer)
                 {
-                    Vector away = p - _visualPointer; double d = away.Length;
-                    if (d > .1 && d < PointerPush) p += away / d * (18 * _pointerStrength * (1 - d / PointerPush));
+                    Vector away = p - _visualPointer;
+                    double distance = away.LengthSquared / (PointerPush * PointerPush);
+                    if (distance < 1) p += away * (.31 * _pointerStrength * (1 - distance));
                 }
-                p = new Point(p.X * sx, p.Y * sy);
                 _positions[i] = p;
-                minX = Math.Min(minX, p.X); minY = Math.Min(minY, p.Y); maxX = Math.Max(maxX, p.X); maxY = Math.Max(maxY, p.Y);
             }
-            var cursor = new Point(_visualPointer.X * sx, _visualPointer.Y * sy);
-            if (pointer) { minX = Math.Min(minX, cursor.X); minY = Math.Min(minY, cursor.Y); maxX = Math.Max(maxX, cursor.X); maxY = Math.Max(maxY, cursor.Y); }
-            // Everything of this frame lies inside the particles' bounding box: clear what the last frame drew plus that box.
-            var current = DirtyRect((int)minX - 6, (int)minY - 6, (int)maxX + 7, (int)maxY + 7);
-            var dirty = Union(_drawn, current);
-            for (int y = dirty.Y; y < dirty.Y + dirty.Height; y++) Array.Clear(_buffer, y * bw + dirty.X, dirty.Width);
 
-            int lr = _dark ? 245 : 138, lg = _dark ? 92 : 40, lb = _dark ? 92 : 48;
-            double lineAlpha = _dark ? .78 : .55, dotAlpha = _dark ? .95 : .8;
-            double link = LinkDistance * sx, reach = PointerReach * sx;
+            // Batch all plasma arcs into 6 opacity buckets -> only <= 18 GPU DrawGeometry calls for the entire screen!
+            var geometries = new StreamGeometry[Buckets];
+            var contexts = new StreamGeometryContext[Buckets];
+            int linkCount = 0;
+            Action<Point, Point, double, int> addArc = (a, b, strength, seed) =>
+            {
+                int bucket = (int)(Math.Min(0.999, Math.Max(0, strength)) * Buckets);
+                if (bucket < 0) return;
+                if (geometries[bucket] == null)
+                {
+                    geometries[bucket] = new StreamGeometry();
+                    contexts[bucket] = geometries[bucket].Open();
+                }
+                var ctx = contexts[bucket];
+                // Lightweight 2-segment living plasma filament (zero expensive cubic/quadratic Bezier flattening on CPU).
+                double mx = (a.X + b.X) * 0.5, my = (a.Y + b.Y) * 0.5;
+                double dx = b.X - a.X, dy = b.Y - a.Y;
+                double wave = Math.Sin(_twinkleTime * 1.6 + seed * 0.73) * (_running ? 0.042 : 0.016);
+                Point bend = new Point(mx - dy * wave, my + dx * wave);
+                ctx.BeginFigure(a, false, false);
+                ctx.LineTo(bend, true, false);
+                ctx.LineTo(b, true, false);
+                linkCount++;
+            };
+
             for (int i = 0; i < Count; i++)
             {
                 Point a = _positions[i];
-                for (int j = i + 1; j < Count; j++)
-                {
-                    double dx = a.X - _positions[j].X, dy = a.Y - _positions[j].Y, distance = Math.Sqrt(dx * dx + dy * dy);
-                    if (distance < link) Line(a, _positions[j], lr, lg, lb, lineAlpha * Math.Pow(1 - distance / link, .7)); // softer fade keeps mid-range links readable
-                }
+                if (a.X <= -LinkDistance || a.X >= width + LinkDistance || a.Y <= -LinkDistance || a.Y >= height + LinkDistance) continue;
+                int cell = (1 + (int)(Math.Min(height, a.Y) / LinkDistance)) * columns + 1 + (int)(Math.Min(width, a.X) / LinkDistance);
+                for (int row = cell - columns; row <= cell + columns && _links[i] < _linkLimit; row += columns)
+                    for (int c = row - 1; c <= row + 1 && _links[i] < _linkLimit; c++)
+                        for (int j = _cellHead[c] - 1; j >= 0 && _links[i] < _linkLimit; j = _cellNext[j] - 1)
+                        {
+                            if (_links[j] >= _linkLimit) continue;
+                            Point b = _positions[j];
+                            double d = (a - b).LengthSquared / (LinkDistance * LinkDistance);
+                            if (d >= 1) continue;
+                            _links[i]++; _links[j]++;
+                            addArc(a, b, .78 * FadeLut[(int)(255 * d)], i * 31 + j);
+                        }
+                _cellNext[i] = _cellHead[cell];
+                _cellHead[cell] = i + 1;
                 if (pointer)
                 {
-                    double distance = (a - cursor).Length;
-                    if (distance < reach) Line(a, cursor, lr, lg, lb, Math.Min(1, lineAlpha * 1.25) * (1 - distance / reach) * _pointerStrength);
+                    double d = (a - _visualPointer).LengthSquared / (PointerReach * PointerReach);
+                    if (d < 1) addArc(a, _visualPointer, .96 * FadeLut[(int)(255 * d)] * _pointerStrength, i * 67 + 11);
                 }
             }
-            double radius = 2.3 * sx;
-            for (int i = 0; i < Count; i++) Dot(_positions[i], radius, _dark ? 255 : 138, _dark ? 118 : 40, _dark ? 110 : 48, dotAlpha);
-            if (dirty.Width > 0 && dirty.Height > 0) _bitmap.WritePixels(dirty, _buffer, bw * 4, dirty.X, dirty.Y);
-            _drawn = current;
-            if (resized) InvalidateVisual();
-        }
+            _drawnLinks = linkCount;
 
-        private Int32Rect DirtyRect(int x0, int y0, int x1, int y1)
-        {
-            x0 = Math.Max(0, x0); y0 = Math.Max(0, y0); x1 = Math.Min(_width, x1); y1 = Math.Min(_height, y1);
-            return x1 <= x0 || y1 <= y0 ? Int32Rect.Empty : new Int32Rect(x0, y0, x1 - x0, y1 - y0);
-        }
-        private static Int32Rect Union(Int32Rect a, Int32Rect b)
-        {
-            if (a.IsEmpty || a.Width == 0) return b;
-            if (b.IsEmpty || b.Width == 0) return a;
-            int x0 = Math.Min(a.X, b.X), y0 = Math.Min(a.Y, b.Y);
-            return new Int32Rect(x0, y0, Math.Max(a.X + a.Width, b.X + b.Width) - x0, Math.Max(a.Y + a.Height, b.Y + b.Height) - y0);
-        }
-
-        // Premultiplied "over" blend of one colour at coverage alpha (0..1); x/255 computed without division.
-        private void Blend(int x, int y, int r, int g, int b, double alpha)
-        {
-            if (x < 0 || y < 0 || x >= _width || y >= _height || alpha <= 0.004) return;
-            int a = (int)(alpha * 255 + .5); if (a > 255) a = 255;
-            int index = y * _width + x, d = _buffer[index], inv = 255 - a;
-            int na = a + ((((d >> 24) & 255) * inv + 128) * 257 >> 16);
-            int nr = ((r * a + 128) * 257 >> 16) + ((((d >> 16) & 255) * inv + 128) * 257 >> 16);
-            int ng = ((g * a + 128) * 257 >> 16) + ((((d >> 8) & 255) * inv + 128) * 257 >> 16);
-            int nb = ((b * a + 128) * 257 >> 16) + (((d & 255) * inv + 128) * 257 >> 16);
-            _buffer[index] = (na << 24) | (nr << 16) | (ng << 8) | nb;
-        }
-
-        // Xiaolin Wu anti-aliased line: one pixel wide and sharp at device resolution.
-        private void Line(Point from, Point to, int r, int g, int b, double alpha)
-        {
-            if (alpha <= 0.004) return;
-            double x0 = from.X, y0 = from.Y, x1 = to.X, y1 = to.Y;
-            bool steep = Math.Abs(y1 - y0) > Math.Abs(x1 - x0);
-            if (steep) { double t = x0; x0 = y0; y0 = t; t = x1; x1 = y1; y1 = t; }
-            if (x0 > x1) { double t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
-            double dx = x1 - x0, gradient = dx < 1e-6 ? 1 : (y1 - y0) / dx, y = y0 + gradient * (Math.Round(x0) - x0);
-            for (int x = (int)Math.Round(x0); x <= (int)Math.Round(x1); x++, y += gradient)
+            for (int b = 0; b < Buckets; b++)
             {
-                int iy = (int)Math.Floor(y); double f = y - iy;
-                if (steep) { Blend(iy, x, r, g, b, alpha * (1 - f)); Blend(iy + 1, x, r, g, b, alpha * f); }
-                else { Blend(x, iy, r, g, b, alpha * (1 - f)); Blend(x, iy + 1, r, g, b, alpha * f); }
-            }
-        }
-
-        private void Dot(Point centre, double radius, int r, int g, int b, double alpha)
-        {
-            int x0 = (int)Math.Floor(centre.X - radius - 1), x1 = (int)Math.Ceiling(centre.X + radius + 1);
-            int y0 = (int)Math.Floor(centre.Y - radius - 1), y1 = (int)Math.Ceiling(centre.Y + radius + 1);
-            for (int y = y0; y <= y1; y++)
-                for (int x = x0; x <= x1; x++)
+                if (contexts[b] != null)
                 {
-                    double d = Math.Sqrt((x + .5 - centre.X) * (x + .5 - centre.X) + (y + .5 - centre.Y) * (y + .5 - centre.Y));
-                    Blend(x, y, r, g, b, alpha * Math.Max(0, Math.Min(1, radius + .5 - d)));
+                    contexts[b].Close();
+                    geometries[b].Freeze();
                 }
+            }
+
+            Pen[] auraPens = _dark ? NightAura : DayAura;
+            Pen[] midPens = _dark ? NightMid : DayMid;
+            Pen[] corePens = _dark ? NightCore : DayCore;
+            WriteableBitmap[] orbs = _dark ? NightOrbs : DayOrbs;
+
+            using (var dc = _visual.RenderOpen())
+            {
+                // Pass 1: Layered GPU-anti-aliased plasma energy arcs (Aura -> Mid Sheath -> Hot Core).
+                for (int b = 0; b < Buckets; b++)
+                {
+                    if (geometries[b] == null) continue;
+                    if (_tier != 1) dc.DrawGeometry(null, auraPens[b], geometries[b]);
+                    dc.DrawGeometry(null, midPens[b], geometries[b]);
+                    dc.DrawGeometry(null, corePens[b], geometries[b]);
+                }
+
+                // Pass 2: Crisp 64x64 GPU-textured plasma star orbs with organic twinkle & comet micro-wake.
+                for (int i = 0; i < Count; i++)
+                {
+                    Point p = _positions[i];
+                    if (p.X < -30 || p.X > width + 30 || p.Y < -30 || p.Y > height + 30) continue;
+                    int magnitude = i * 37 % 100;
+                    int magIdx = magnitude < 50 ? 0 : magnitude < 84 ? 1 : 2;
+                    int phase = (int)(_twinkleTime * (38 + i % 31) + i * 101) & 255;
+                    double pulse = SinLut[phase];
+                    double r = OrbRadii[magIdx] * (0.86 + 0.22 * pulse);
+                    dc.DrawImage(orbs[magIdx], new Rect(p.X - r, p.Y - r, r * 2, r * 2));
+                }
+            }
+
+            if (_running)
+            {
+                long ticks = Stopwatch.GetTimestamp() - start;
+                if (ticks > Stopwatch.Frequency * .008)
+                {
+                    _fastFrames = 0;
+                    if (++_slowFrames >= 4)
+                    {
+                        _slowFrames = 0;
+                        _fps = _fps > 30 ? 30 : _fps > 20 ? 20 : 15;
+                    }
+                }
+                else
+                {
+                    _slowFrames = 0;
+                    if (_fps < _targetFps && ticks < Stopwatch.Frequency * .003 && ++_fastFrames >= 20)
+                    {
+                        _fastFrames = 0;
+                        _fps = _targetFps;
+                    }
+                }
+            }
         }
     }
 
@@ -846,6 +1017,21 @@ namespace Blackwall
         private string _appSearchText = "";
         private TextBox _sectionSearch;
         private Button _installSelectedButton;
+        private Button _upgradeAllButton;
+        private Button _cancelSoftwareButton;
+        private Border _softwareBatchBar;
+        private TextBlock _softwareBatchSummary;
+        private Button _clearSoftwareSelectionButton;
+        private volatile System.Threading.CancellationTokenSource _softwareCancel;
+        private volatile bool _softwareInstallerRunning;
+        private volatile Process _timedOutInstaller;
+        private volatile Task _activeSoftwareDownloadTask;
+        private volatile string _activeSoftwareDownloadFile;
+        private readonly List<Button> _appInstallButtons = new List<Button>();
+        private readonly Dictionary<string, CheckBox> _appCheckboxes = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Border> _appCards = new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, HashSet<string>> _selectedWorkloads = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _workloadDrawersOpen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         // Every change Blackwall makes is journaled with the exact prior values, so it can be undone without a restore point.
         private string _changesPath;
         // The session's own account when Blackwall runs as a different one; null when they are the same or unknown.
@@ -858,18 +1044,30 @@ namespace Blackwall
 
         internal static bool TouchesUserHive(Dictionary<string, object> tweak)
         {
-            object ops;
-            return tweak.TryGetValue("applyOps", out ops) && ops is IEnumerable && ((IEnumerable)ops).OfType<Dictionary<string, object>>().Any(op => op.ContainsKey("hive") && Convert.ToString(op["hive"]) == "HKCU");
+            foreach (string key in new[] { "applyOps", "undoOps", "restoreOps" })
+            {
+                object ops;
+                if (tweak.TryGetValue(key, out ops) && ops is IEnumerable &&
+                    ((IEnumerable)ops).OfType<Dictionary<string, object>>().Any(IsUserOperation)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsUserOperation(Dictionary<string, object> op)
+        {
+            string type = DictStr(op, "type");
+            return DictStr(op, "hive").Equals("HKCU", StringComparison.OrdinalIgnoreCase)
+                || type == "appx_install" || type == "appx_remove" || type == "appx_restore";
         }
         private List<Dictionary<string, object>> _changes = new List<Dictionary<string, object>>();
         private Dictionary<string, object> _restorePointRecord;
         private bool _restorePointDialogOpen;
         private DateTime _lastRestorePointWatch = DateTime.MinValue;
-        private bool _preferDirectHttpsDownload = false;
 
         private Dictionary<string, object> _hardware = null;
         private List<Dictionary<string, object>> _tweaks = new List<Dictionary<string, object>>();
         private Dictionary<string, bool> _tweakStates = new Dictionary<string, bool>();
+        private bool _tweakReadInvalidated;
         private Dictionary<string, Action<bool>> _tweakCardUpdaters = new Dictionary<string, Action<bool>>();
         private List<Dictionary<string, object>> _apps = new List<Dictionary<string, object>>();
         private List<string> _appCategories = new List<string>();
@@ -881,8 +1079,6 @@ namespace Blackwall
         private Window _otaDialog;
         private Border _otaNotice;
         private bool _otaInProgress;
-        internal bool UpdateOnly;
-        internal string RequestedUpdateVersion, RequestedUpdateHash;
         private List<Dictionary<string, object>> _liveScripts = new List<Dictionary<string, object>>();
         private bool _monitorProcessesChanged;
         private readonly Dictionary<int, TextBlock> _monitorProcessMemoryLabels = new Dictionary<int, TextBlock>();
@@ -949,6 +1145,7 @@ namespace Blackwall
         private Func<Dictionary<string, object>, bool> _confirmCatalogRevert;
         private Func<List<Dictionary<string, object>>, bool> _confirmLeftoverRevert;
         private Func<List<Dictionary<string, object>>, int, bool> _confirmFullReset;
+        private Func<List<Dictionary<string, object>>, int, bool> _confirmBatchRevert;
         private Action<List<string>, List<KeyValuePair<string, string>>> _reportFullReset;
         private Func<string, string> _powercfg;
         private Func<string, string, string> _appxTool;
@@ -971,7 +1168,6 @@ namespace Blackwall
         private RotateTransform _dashboardEdgeRotation;
         private readonly RotateTransform _scanEdgeRotation = new RotateTransform(0, 0.5, 0.5);
         private LinearGradientBrush _scanEdgeBrush;
-        private System.Windows.Media.Effects.DropShadowEffect _logoHalo;
         private static readonly DependencyProperty MotionWiredProperty = DependencyProperty.RegisterAttached("MotionWired", typeof(bool), typeof(MainWindow), new PropertyMetadata(false));
         private static readonly DependencyProperty SidebarWidthProperty = DependencyProperty.Register("SidebarWidth", typeof(double), typeof(MainWindow), new PropertyMetadata(248.0, (d, e) =>
         {
@@ -990,13 +1186,14 @@ namespace Blackwall
             _confirmCatalogRevert = ConfirmCatalogRevert;
             _confirmLeftoverRevert = ConfirmLeftoverRevert;
             _confirmFullReset = ConfirmFullReset;
+            _confirmBatchRevert = ConfirmBatchRevert;
             _reportFullReset = ReportFullReset;
             _powercfg = RunPowercfg;
             _appxTool = RunAppxTool;
             _confirmPowerRepair = ConfirmPowerRepair;
             _confirmCleanup = ConfirmCleanup;
             _ensureRestorePoint = EnsureRestorePointCoreAsync;
-            _checkRestorePoint = () => Task.Run(() => CheckRecordedRestorePoint());
+            _checkRestorePoint = CheckRecordedRestorePointAsync;
             _notifyPreference = NotifyPreference;
             _restartExplorer = RestartExplorerAsync;
             _confirmRestart = ConfirmRestart;
@@ -1065,7 +1262,6 @@ namespace Blackwall
             {
                 SystemParameters.StaticPropertyChanged -= OnSystemMotionChanged;
                 _scriptMonitorTimer.Stop();
-                if (_logoHalo != null) _logoHalo.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.BlurRadiusProperty, null);
                 if (_network != null) _network.SetRunning(false);
                 SetDashboardEdgeMotion(false);
                 SetCeitoMotion(false);
@@ -1093,7 +1289,6 @@ namespace Blackwall
 
             this.Loaded += async (s, e) =>
             {
-                if (UpdateOnly) { ShowOtaUpdateDialog(); Application.Current.Shutdown(); return; }
                 TriggerLogoGlitch();
                 RenderCurrentTab();
                 await Dispatcher.Yield(DispatcherPriority.Background);
@@ -1111,6 +1306,7 @@ namespace Blackwall
                 }
             };
             _scriptMonitorTimer.Start();
+            this.Closing += (s, e) => CleanupSoftwareOnWindowClose();
         }
 
         private void LoadUiPreferences()
@@ -1126,6 +1322,29 @@ namespace Blackwall
             catch { AppendLog("Preferencias no válidas; se usarán los valores iniciales.", "warn", "Sistema"); }
         }
 
+        private static void ReplaceFileWithRetry(string source, string destination)
+        {
+            int[] delays = new[] { 40, 80, 120, 160, 200 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(destination)) File.Replace(source, destination, null);
+                    else File.Move(source, destination);
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (attempt >= delays.Length) throw;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt >= delays.Length) throw;
+                }
+                System.Threading.Thread.Sleep(delays[attempt]);
+            }
+        }
+
         private void SaveUiPreferences()
         {
             try
@@ -1133,8 +1352,7 @@ namespace Blackwall
                 Directory.CreateDirectory(Path.GetDirectoryName(_preferencesPath));
                 string temp = _preferencesPath + ".tmp";
                 File.WriteAllText(temp, _json.Serialize(new { sidebarCollapsed = _sidebarCollapsed, reduceMotion = _reduceMotion, dark = _isDark }));
-                if (File.Exists(_preferencesPath)) File.Replace(temp, _preferencesPath, null);
-                else File.Move(temp, _preferencesPath);
+                ReplaceFileWithRetry(temp, _preferencesPath);
             }
             catch (Exception ex) { AppendLog("No se pudo guardar la preferencia visual: " + ex.Message, "INTERFAZ"); }
         }
@@ -1149,10 +1367,23 @@ namespace Blackwall
         {
             try
             {
-                if (!File.Exists(_changesPath)) { _changes = new List<Dictionary<string, object>>(); _restorePointRecord = null; return; }
+                if (!File.Exists(_changesPath)) { _changes = new List<Dictionary<string, object>>(); SetRestorePointState(null, "none", null); return; }
                 var journal = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(_changesPath));
-                _restorePointRecord = journal.ContainsKey("restorePoint") ? journal["restorePoint"] as Dictionary<string, object> : null;
+                var record = journal.ContainsKey("restorePoint") ? journal["restorePoint"] as Dictionary<string, object> : null;
+                if (record == null || _restorePointRecord == null || record.Count != _restorePointRecord.Count ||
+                    record.Any(pair => !_restorePointRecord.ContainsKey(pair.Key) || !Equals(pair.Value, _restorePointRecord[pair.Key])))
+                    SetRestorePointState(record, "none", null);
                 var loaded = journal.ContainsKey("changes") ? ConvertToDictList(journal["changes"]) : new List<Dictionary<string, object>>();
+                // Older versions could record a deletion for a service absent during capture.
+                // Keep the other valid restore operations in a mixed entry.
+                foreach (var change in loaded)
+                {
+                    object raw;
+                    if (!change.TryGetValue("restoreOps", out raw) || !(raw is IEnumerable) || raw is string) continue;
+                    var ops = ((IEnumerable)raw).Cast<object>().ToList();
+                    int removed = ops.RemoveAll(item => item is Dictionary<string, object> && IsServiceStartDelete((Dictionary<string, object>)item));
+                    if (removed > 0) change["restoreOps"] = ops.Count == 0 ? null : ops;
+                }
                 _changes = loaded.Where(IsAllowedChange).ToList();
                 if (_changes.Count < loaded.Count)
                     AppendLog((loaded.Count - _changes.Count) + " entradas del registro de cambios se descartaron: piden cambios que el catálogo de Blackwall no hace (archivo dañado o manipulado).", "warn", "Seguridad");
@@ -1170,14 +1401,33 @@ namespace Blackwall
         }
 
         // Built once per catalog instead of once per journal operation.
-        private List<Dictionary<string, object>> _catalogOps;
+        private HashSet<string> _catalogOps;
         private object _catalogOpsSource;
 
-        private List<Dictionary<string, object>> CatalogOps()
+        private HashSet<string> CatalogOps()
         {
             if (_catalogOps == null || !ReferenceEquals(_catalogOpsSource, _tweaks))
             {
-                _catalogOps = _tweaks.SelectMany(t => ConvertToDictList(t.ContainsKey("applyOps") ? t["applyOps"] : null).Concat(ConvertToDictList(t.ContainsKey("undoOps") ? t["undoOps"] : null))).ToList();
+                var index = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var tweak in _tweaks)
+                foreach (string field in new[] { "applyOps", "undoOps" })
+                foreach (var op in ConvertToDictList(tweak.ContainsKey(field) ? tweak[field] : null))
+                {
+                    string type = GetStr(op, "type"), name = GetStr(op, "name");
+                    if (type == "service_stop") index.Add("service:" + name);
+                    else if (type == "powercfg")
+                    {
+                        string[] parts = GetStr(op, "args").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length == 3 && parts[0] == "/duplicatescheme") index.Add("scheme:" + parts[2]);
+                        if (parts.Length == 5) index.Add("power:" + parts[2] + " " + parts[3]);
+                    }
+                    else if (type.StartsWith("reg_", StringComparison.Ordinal))
+                    {
+                        string path = GetStr(op, "hive") + "\\" + GetStr(op, "key");
+                        index.Add(type == "reg_delete_tree" ? "tree:" + path : "value:" + path + "\0" + name);
+                    }
+                }
+                _catalogOps = index;
                 _catalogOpsSource = _tweaks;
             }
             return _catalogOps;
@@ -1188,6 +1438,7 @@ namespace Blackwall
             var catalog = CatalogOps();
             var ignore = StringComparison.OrdinalIgnoreCase;
             string type = GetStr(op, "type");
+            if (IsServiceStartDelete(op)) return false;
             if (type == "appx_install") return IsAllowedAppxPackage(GetStr(op, "name"));
             if (type == "reg_value" || type == "reg_delete")
             {
@@ -1199,19 +1450,22 @@ namespace Blackwall
                     // service only as automatic (2), manual (3) or disabled (4), never as a boot or system driver.
                     RegistryValueKind kind;
                     if (!Enum.TryParse(GetStr(op, "kind"), out kind) || kind == RegistryValueKind.None || kind == RegistryValueKind.Unknown) return false;
-                    if (hive == "HKLM" && name.Equals("Start", ignore) && Regex.IsMatch(key, @"^SYSTEM\\CurrentControlSet\\Services\\[^\\]+$", RegexOptions.IgnoreCase))
+                    if (ServiceStartName(op) != null)
                     {
                         long start;
                         if (kind != RegistryValueKind.DWord || !long.TryParse(Convert.ToString(op["value"], System.Globalization.CultureInfo.InvariantCulture), out start) || start < 2 || start > 4) return false;
                     }
                 }
                 // A startup program's on/off switch: harmless to put back, whatever the program is called.
+                if (key.IndexOf('\0') >= 0 || name.IndexOf('\0') >= 0) return false;
                 if (IsStartupApprovedKey(key) && (type == "reg_delete" || GetStr(op, "kind") == "Binary")) return true;
-                return catalog.Any(c => GetStr(c, "hive") == hive && (GetStr(c, "type") == "reg_delete_tree"
-                    ? key.Equals(GetStr(c, "key"), ignore) || key.StartsWith(GetStr(c, "key") + "\\", ignore)
-                    : key.Equals(GetStr(c, "key"), ignore) && name.Equals(GetStr(c, "name"), ignore)));
+                string path = hive + "\\" + key;
+                if (catalog.Contains("value:" + path + "\0" + name)) return true;
+                for (int end = path.Length; end > 0; end = path.LastIndexOf('\\', end - 1))
+                    if (catalog.Contains("tree:" + path.Substring(0, end))) return true;
+                return false;
             }
-            if (type == "service_start") return catalog.Any(c => GetStr(c, "type") == "service_stop" && GetStr(c, "name").Equals(GetStr(op, "name"), ignore));
+            if (type == "service_start") return catalog.Contains("service:" + GetStr(op, "name"));
             if (type != "powercfg") return false;
             string args = GetStr(op, "args");
             const string guid = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
@@ -1219,13 +1473,9 @@ namespace Blackwall
             if (Regex.IsMatch(args, "^/hibernate (on|off|/size [0-9]{1,3})$", RegexOptions.IgnoreCase)) return true;
             Match delete = Regex.Match(args, "^/delete (" + guid + ")$", RegexOptions.IgnoreCase);
             if (delete.Success && delete.Groups[1].Value.Equals(RepairSchemeGuid, ignore)) return true;
-            if (delete.Success) return catalog.Any(c => GetStr(c, "args").StartsWith("/duplicatescheme ", ignore) && GetStr(c, "args").EndsWith(" " + delete.Groups[1].Value, ignore));
+            if (delete.Success) return catalog.Contains("scheme:" + delete.Groups[1].Value);
             Match index = Regex.Match(args, "^/set(ac|dc)valueindex " + guid + " (\\S+) (\\S+) [0-9]+$", RegexOptions.IgnoreCase);
-            return index.Success && catalog.Any(c =>
-            {
-                string[] p = GetStr(c, "args").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                return p.Length == 5 && p[2].Equals(index.Groups[2].Value, ignore) && p[3].Equals(index.Groups[3].Value, ignore);
-            });
+            return index.Success && catalog.Contains("power:" + index.Groups[2].Value + " " + index.Groups[3].Value);
         }
 
         private FileStream _systemChangeLock;
@@ -1259,6 +1509,7 @@ namespace Blackwall
 
         private void EndSystemChange()
         {
+            _cachedPages.Clear();
             if (_systemChangeLock == null) return;
             WriteChangeLog("==== FIN #" + _changeSession + " · " + _changeOrigin + " · " + _changes.Count + " cambios guardados ====");
             _changeOrigin = _changeSession = null;
@@ -1274,8 +1525,7 @@ namespace Blackwall
             // Flushed to the disk before it replaces the journal: a power cut right after a change never leaves it empty.
             byte[] bytes = new UTF8Encoding(false).GetBytes(_json.Serialize(new Dictionary<string, object> { { "restorePoint", _restorePointRecord }, { "changes", _changes } }));
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None)) { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
-            if (File.Exists(_changesPath)) File.Replace(temp, _changesPath, null);
-            else File.Move(temp, _changesPath);
+            ReplaceFileWithRetry(temp, _changesPath);
         }
 
         private void OnSystemMotionChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -1286,6 +1536,7 @@ namespace Blackwall
         private SmoothScrollViewer CreateSmoothScroller()
         {
             var viewer = new SmoothScrollViewer { ReduceMotion = !MotionAllowed };
+            viewer.OffsetChanged += StopScrollEffects;
             _scrollViewers.Add(viewer);
             return viewer;
         }
@@ -1303,7 +1554,7 @@ namespace Blackwall
             }
             if (!MotionAllowed && _mainScroll != null)
             {
-                StopEntrances();
+                StopScrollEffects();
                 BeginAnimation(SidebarWidthProperty, null);
                 _sidebarBorder.Width = _sidebarCollapsed ? 72 : 248;
                 _mainScroll.BeginAnimation(OpacityProperty, null);
@@ -1332,13 +1583,9 @@ namespace Blackwall
         private void UpdateAmbientMotion()
         {
             if (_network != null) _network.SetRunning(MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized);
-            SetDashboardEdgeMotion(MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized && _activeTab == "hardware");
+            SetDashboardEdgeMotion(MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized && _activeTab == "hardware" && _readTasks.ContainsKey("hardware"));
             SetScanEdgeMotion(MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized && _activeTab == "hardware" && _readTasks.ContainsKey("hardware"));
             SetCeitoMotion(MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized && _activeTab == "ceito" && !_ceitoUnlocked);
-            if (_logoHalo != null)
-            {
-                _logoHalo.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.BlurRadiusProperty, null);
-            }
         }
 
         // A slow decorative turn needs no more than 30 fps; at 60 it kept the whole window recomposing at full rate.
@@ -1371,7 +1618,7 @@ namespace Blackwall
             if (!MotionAllowed) return;
             var translate = new TranslateTransform();
             element.RenderTransform = translate;
-            translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(distance, 0, TimeSpan.FromMilliseconds(milliseconds)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop });
+            translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(distance, 0, TimeSpan.FromMilliseconds(milliseconds)) { EasingFunction = PageEase, FillBehavior = FillBehavior.Stop });
             element.BeginAnimation(OpacityProperty, new DoubleAnimation(0.65, 1, TimeSpan.FromMilliseconds(milliseconds)) { FillBehavior = FillBehavior.Stop });
         }
 
@@ -1380,18 +1627,24 @@ namespace Blackwall
             foreach (var element in _motionEntrances)
             {
                 element.BeginAnimation(OpacityProperty, null);
-                TransformGroup group = element.RenderTransform as TransformGroup;
-                if (group != null) foreach (var transform in group.Children)
-                {
-                    var translate = transform as TranslateTransform;
-                    var scale = transform as ScaleTransform;
-                    if (translate != null) translate.BeginAnimation(TranslateTransform.YProperty, null);
-                    if (scale != null) scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-                }
+                var translate = element.RenderTransform as TranslateTransform;
+                if (translate != null) translate.BeginAnimation(TranslateTransform.YProperty, null);
                 element.RenderTransform = Transform.Identity;
             }
             _motionEntrances.Clear();
             _revealedCards.Clear();
+        }
+
+        private static FrameworkElement FindSearchTarget(DependencyObject node, string id)
+        {
+            var element = node as FrameworkElement;
+            if (element != null && (element.Tag as string) == id) return element;
+            foreach (var child in LogicalTreeHelper.GetChildren(node).OfType<DependencyObject>())
+            {
+                var match = FindSearchTarget(child, id);
+                if (match != null) return match;
+            }
+            return null;
         }
 
         private IEnumerable<FrameworkElement> MotionCards(DependencyObject node)
@@ -1405,11 +1658,13 @@ namespace Blackwall
             }
         }
 
+        private static readonly CubicEase PageEase = (CubicEase)new CubicEase { EasingMode = EasingMode.EaseOut }.GetAsFrozen();
+
         private void AnimatePage(FrameworkElement page)
         {
             if (_mainScroll.Content != page) return;
             StopEntrances();
-            if (!MotionAllowed) return;
+            if (!MotionAllowed || IsScrollActive()) return;
             _motionPage = page;
             _pageMotionCards = MotionCards(page).ToList();
             RevealVisibleCards(page);
@@ -1429,21 +1684,16 @@ namespace Blackwall
                 _revealedCards.Add(card);
                 double delay = Math.Min(index++ * 12, 36);
                 var translate = new TranslateTransform();
-                var scale = new ScaleTransform(1, 1);
-                var transforms = new TransformGroup();
-                transforms.Children.Add(scale);
-                transforms.Children.Add(translate);
-                card.RenderTransformOrigin = new Point(0.5, 0.5);
-                card.RenderTransform = transforms;
+                card.RenderTransform = translate;
                 var slide = new DoubleAnimationUsingKeyFrames { FillBehavior = FillBehavior.Stop };
                 slide.KeyFrames.Add(new LinearDoubleKeyFrame(3, KeyTime.FromTimeSpan(TimeSpan.Zero)));
                 slide.KeyFrames.Add(new LinearDoubleKeyFrame(3, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delay))));
-                slide.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delay + 135)), new CubicEase { EasingMode = EasingMode.EaseOut }));
+                slide.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delay + 135)), PageEase));
                 translate.BeginAnimation(TranslateTransform.YProperty, slide);
                 var reveal = new DoubleAnimationUsingKeyFrames { FillBehavior = FillBehavior.Stop };
                 reveal.KeyFrames.Add(new LinearDoubleKeyFrame(0.82, KeyTime.FromTimeSpan(TimeSpan.Zero)));
                 reveal.KeyFrames.Add(new LinearDoubleKeyFrame(0.82, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delay))));
-                reveal.KeyFrames.Add(new EasingDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delay + 135)), new CubicEase { EasingMode = EasingMode.EaseOut }));
+                reveal.KeyFrames.Add(new EasingDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delay + 135)), PageEase));
                 card.BeginAnimation(OpacityProperty, reveal);
                 _motionEntrances.Add(card);
             }
@@ -1468,13 +1718,36 @@ namespace Blackwall
             {
                 var frame = button.Template.FindName("Frame", button) as Border;
                 var move = frame == null ? null : frame.RenderTransform as TranslateTransform;
-                if (move != null) move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(move.Y, 0, TimeSpan.FromMilliseconds(MotionAllowed ? 180 : 0)));
+                if (move != null) move.BeginAnimation(TranslateTransform.YProperty, MotionAllowed && !IsScrollActive()
+                    ? new DoubleAnimation(move.Y, 0, TimeSpan.FromMilliseconds(180)) : null);
             };
+        }
+
+        private bool IsScrollActive()
+        {
+            foreach (var viewer in _scrollViewers) if (viewer.IsScrolling) return true;
+            return false;
+        }
+
+        private readonly HashSet<Border> _activeSheens = new HashSet<Border>();
+
+        private void StopScrollEffects()
+        {
+            StopEntrances();
+            foreach (var edge in _activeSheens)
+            {
+                var brush = edge.BorderBrush as LinearGradientBrush;
+                var sweep = brush == null ? null : brush.RelativeTransform as TranslateTransform;
+                if (sweep != null) sweep.BeginAnimation(TranslateTransform.XProperty, null);
+                edge.BorderBrush = null;
+            }
+            _activeSheens.Clear();
+            foreach (var card in _pageMotionCards.OfType<MaterialCard>()) card.StopMotion();
         }
 
         private void PlayButtonSheen(Button button)
         {
-            if (!MotionAllowed || !button.IsEnabled) return;
+            if (!MotionAllowed || IsScrollActive() || !button.IsEnabled) return;
             var sheen = button.Template.FindName("Sheen", button) as Border;
             var frame = button.Template.FindName("Frame", button) as Border;
             if (sheen == null || frame == null) return;
@@ -1490,23 +1763,25 @@ namespace Blackwall
             sheen.Background = null;
             sheen.BorderBrush = brush;
             var reflection = new DoubleAnimation(-1.3, 1.3, TimeSpan.FromMilliseconds(520)) { FillBehavior = FillBehavior.Stop };
-            reflection.Completed += (s, e) => { if (sheen.BorderBrush == brush) sheen.BorderBrush = null; };
+            _activeSheens.Add(sheen);
+            reflection.Completed += (s, e) => { if (sheen.BorderBrush == brush) { sheen.BorderBrush = null; _activeSheens.Remove(sheen); } };
             sweep.BeginAnimation(TranslateTransform.XProperty, reflection);
             var lift = frame.RenderTransform as TranslateTransform;
             if (lift == null) { lift = new TranslateTransform(); frame.RenderTransform = lift; }
-            lift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(lift.Y, -1, TimeSpan.FromMilliseconds(160)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            lift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(lift.Y, -1, TimeSpan.FromMilliseconds(160)) { EasingFunction = PageEase });
         }
 
         private void PlaySearchSheen(Border edge)
         {
-            if (!MotionAllowed) return;
+            if (!MotionAllowed || IsScrollActive()) return;
             var brush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, .25) };
             brush.GradientStops.Add(new GradientStop(Colors.Transparent, .38));
             brush.GradientStops.Add(new GradientStop(Color.FromArgb(_isDark ? (byte)220 : (byte)130, 225, 67, 73), .5));
             brush.GradientStops.Add(new GradientStop(Colors.Transparent, .62));
             var sweep = new TranslateTransform(); brush.RelativeTransform = sweep; edge.BorderBrush = brush;
             var animation = new DoubleAnimation(-1.3, 1.3, TimeSpan.FromMilliseconds(650)) { FillBehavior = FillBehavior.Stop };
-            animation.Completed += (s, e) => { if (edge.BorderBrush == brush) edge.BorderBrush = Brushes.Transparent; };
+            _activeSheens.Add(edge);
+            animation.Completed += (s, e) => { if (edge.BorderBrush == brush) { edge.BorderBrush = Brushes.Transparent; _activeSheens.Remove(edge); } };
             sweep.BeginAnimation(TranslateTransform.XProperty, animation);
         }
 
@@ -1519,7 +1794,7 @@ namespace Blackwall
             double target = _sidebarCollapsed ? 72 : 248;
             SetValue(SidebarWidthProperty, target);
             if (MotionAllowed)
-                BeginAnimation(SidebarWidthProperty, new DoubleAnimation(from, target, TimeSpan.FromMilliseconds(210)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }, FillBehavior = FillBehavior.Stop });
+                BeginAnimation(SidebarWidthProperty, new DoubleAnimation(from, target, TimeSpan.FromMilliseconds(210)) { EasingFunction = PageEase, FillBehavior = FillBehavior.Stop });
         }
 
         private void ApplySidebarState()
@@ -1681,12 +1956,7 @@ namespace Blackwall
             _activityRetry = CreateStyledButton("Intentar de nuevo", true);
             _activityDismiss = CreateStyledButton("Cerrar", false);
             _activityDismiss.Margin = new Thickness(8, 0, 0, 0);
-            _activityRetry.Click += async (s, e) =>
-            {
-                string key = Convert.ToString(_activityRetry.Tag);
-                _readErrors.Remove(key);
-                await LoadModuleAsync(key);
-            };
+            _activityRetry.Click += async (s, e) => await RetryReadAsync(Convert.ToString(_activityRetry.Tag));
             _activityDismiss.Click += (s, e) =>
             {
                 _readErrors.Remove(Convert.ToString(_activityDismiss.Tag));
@@ -1710,6 +1980,17 @@ namespace Blackwall
             Grid.SetRow(_activityPanel, 1);
             Panel.SetZIndex(_activityPanel, 10);
             _rootGrid.Children.Add(_activityPanel);
+        }
+
+        private async Task RetryReadAsync(string key)
+        {
+            _readErrors.Remove(key);
+            string moduleKey = key == "winutil" ? "tweaks" : key;
+            Task read = LoadModuleAsync(moduleKey);
+            if ((_activeTab == "hardware" && moduleKey == "hardware" && _hardware == null) ||
+                (_activeTab == "winutil" && moduleKey == "tweaks" && !_loadedModules.Contains("tweaks")))
+                RenderCurrentTab();
+            await read;
         }
 
         private Task LoadModuleAsync(string key)
@@ -1752,11 +2033,6 @@ namespace Blackwall
                 await read();
                 _loadedModules.Add(key);
                 if (key != "hardware" && !background) SetStatus("Lectura completada: " + _readLabels[key], "Listo");
-                if (key == "hardware" && _activeTab == "hardware" && _activityPanel.Visibility == Visibility.Visible && MotionAllowed && IsVisible)
-                {
-                    _activityPanel.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(180)) { FillBehavior = FillBehavior.Stop });
-                    await Task.Delay(180);
-                }
             }
             catch (Exception ex)
             {
@@ -1768,8 +2044,17 @@ namespace Blackwall
             finally
             {
                 _readTasks.Remove(key);
+                if (key == "monitor") _cachedPages.Remove(key);
+                else _cachedPages.Clear();
                 // A changed process list only rebuilds its own card: the activity log keeps its rows and scroll position.
                 if (CurrentModuleKey() == key && key == "monitor" && _monitorProcessPanel != null) { if (!background || _monitorProcessesChanged) RebuildProcessList(); }
+                else if (key == "tweaks" && _activeTab == "winutil" && _syncWinUtilPreferences != null && !_readErrors.ContainsKey(key))
+                {
+                    SyncWinUtilSelectionVisuals();
+                    UpdateWinUtilLeftovers();
+                    _syncWinUtilPreferences();
+                }
+                else if (_activeTab == "hardware" && _hardware != null && (key == "safety" || key == "tweaks")) RenderCurrentTab();
                 else if (CurrentModuleKey() == key && (!background || key != "monitor" || _monitorProcessesChanged)) RenderCurrentTab();
                 if (!background) UpdateActivityPanel();
             }
@@ -1795,16 +2080,18 @@ namespace Blackwall
             bool failed = key != null && _readErrors.ContainsKey(key);
             bool busy = key != null && _readTasks.ContainsKey(key);
             bool scan = key == "hardware" && _activeTab == "hardware" && busy && !failed;
+            bool firstScan = scan && _hardware == null;
             bool entering = _activityPanel.Visibility != Visibility.Visible && (busy || failed);
             _activityPanel.Visibility = busy || failed ? Visibility.Visible : Visibility.Collapsed;
-            _activityPanel.HorizontalAlignment = scan ? HorizontalAlignment.Center : HorizontalAlignment.Right;
-            _activityPanel.VerticalAlignment = scan ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+            _activityPanel.HorizontalAlignment = firstScan ? HorizontalAlignment.Center : HorizontalAlignment.Right;
+            _activityPanel.VerticalAlignment = firstScan ? VerticalAlignment.Center : VerticalAlignment.Bottom;
             _activityPanel.BorderThickness = new Thickness(scan ? 2.5 : 1);
-            _activityPanel.Width = scan ? 440 : 370;
+            _activityPanel.Width = firstScan ? 440 : 370;
             if (entering && scan && MotionAllowed) _activityPanel.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200)) { FillBehavior = FillBehavior.Stop });
             SetScanEdgeMotion(scan && MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized);
+            SetDashboardEdgeMotion(scan && MotionAllowed && IsVisible && IsActive && WindowState != WindowState.Minimized);
             if (!busy && !failed) return;
-            _activityTitle.Text = failed ? "No se pudo completar la lectura" : scan ? "ESCANEANDO TU EQUIPO" : "LECTURA EN CURSO";
+            _activityTitle.Text = failed ? "No se pudo completar la lectura" : key == "hardware" || (key == "tweaks" && _hardware == null) ? "Detectando el equipo…" : "Lectura en curso";
             _activityDetail.Text = failed ? _readLabels[key] + "\n" + _readErrors[key] : _readLabels[key];
             _activityPanel.BorderBrush = failed ? RiskHighText : scan ? (Brush)_scanEdgeBrush : CyberCyanBrush;
             _activityProgress.Visibility = failed ? Visibility.Collapsed : Visibility.Visible;
@@ -1827,13 +2114,19 @@ namespace Blackwall
         private async Task RefreshHardwareCoreAsync()
         {
             Stopwatch sw = Stopwatch.StartNew();
-            SetStatus("Escaneando hardware por canal nativo WMI/SMBIOS...", "Auditoría en curso");
 
             var report = await Task.Run(() =>
             {
                 var result = new Dictionary<string, object>();
                 // Las consultas independientes se solapan para no sumar sus latencias al arranque.
                 var cpuRead = Task.Run(() => QueryFirstWmi("root\\CIMV2", "SELECT Name, Architecture, SocketDesignation, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, CurrentClockSpeed, L2CacheSize, L3CacheSize, VirtualizationFirmwareEnabled, LoadPercentage FROM Win32_Processor", true));
+                var planRead = Task.Run(() =>
+                {
+                    int exitCode;
+                    string plan = RunSystemToolDirect("powercfg.exe", "/getactivescheme", out exitCode, 3000);
+                    Match name = Regex.Match(plan, @"\((.+)\)\s*$");
+                    return exitCode == 0 && name.Success ? name.Groups[1].Value : "Sin datos";
+                });
                 var tpmRead = Task.Run(() => QueryFirstWmi("root\\CIMV2\\Security\\MicrosoftTpm", "SELECT SpecVersion FROM Win32_Tpm"));
                 var diskRead = Task.Run(() => QueryAllWmi("root\\Microsoft\\Windows\\Storage", "SELECT DeviceId, FriendlyName, SerialNumber, MediaType, BusType, Size, HealthStatus FROM MSFT_PhysicalDisk", false, 15));
                 // Which physical disk holds Windows: SSD-only tweaks must look at that disk, not at "any" disk.
@@ -1935,7 +2228,7 @@ namespace Blackwall
                 result["cpu"] = new Dictionary<string, object>
                 {
                     { "name", GetWmiStr(cpu, "Name", "CPU").Trim() },
-                    { "architecture", "x64 (AMD64 / Intel 64)" },
+                    { "architecture", ProcessorArchitectureName(GetWmiInt(cpu, "Architecture", -1)) },
                     { "socket", GetWmiStr(cpu, "SocketDesignation", "BGA/Socket") },
                     { "physicalCores", GetWmiInt(cpu, "NumberOfCores", Environment.ProcessorCount / 2) },
                     { "logicalThreads", GetWmiInt(cpu, "NumberOfLogicalProcessors", Environment.ProcessorCount) },
@@ -1970,6 +2263,7 @@ namespace Blackwall
                         { "slotName", GetWmiStr(st, "DeviceLocator", "DIMM " + idx) },
                         { "bankLabel", GetWmiStr(st, "BankLabel", "BANK " + (idx - 1)) },
                         { "occupied", true },
+                        { "soldered", IsSolderedFormFactor(GetWmiInt(st, "FormFactor", 0)) },
                         { "capacityGb", capGb },
                         { "speedMhz", speed },
                         { "memType", mType },
@@ -2024,8 +2318,14 @@ namespace Blackwall
                 ReportReadProgress("hardware", 4, 8, "Memoria y sistema · 4/8");
                 try
                 {
-                    DriveInfo cDrive = new DriveInfo("C");
-                    if (cDrive.IsReady) freeCGb = Math.Round(cDrive.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0), 2);
+                    DriveInfo cDrive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+                    if (cDrive.IsReady)
+                    {
+                        freeCGb = Math.Round(cDrive.AvailableFreeSpace / 1073741824.0, 2);
+                        result["systemVolume"] = new Dictionary<string, object> {
+                            { "name", cDrive.Name.TrimEnd('\\') }, { "sizeGb", Math.Round(cDrive.TotalSize / 1073741824.0, 2) }, { "freeGb", freeCGb }
+                        };
+                    }
                 }
                 catch { }
 
@@ -2126,6 +2426,7 @@ namespace Blackwall
                     batteryData["chemistry"] = "Li-Ion / Li-Polymer";
                     batteryData["dischargeRateMw"] = rateMw;
                 }
+                batteryData["powerPlan"] = planRead.GetAwaiter().GetResult();
                 result["battery"] = batteryData;
                 ReportReadProgress("hardware", 7, 8, "Batería · 7/8");
 
@@ -2150,8 +2451,14 @@ namespace Blackwall
                 }
                 catch { }
 
-                TimeSpan upSpan = TimeSpan.FromMilliseconds(Environment.TickCount & Int32.MaxValue);
-                string uptimeStr = upSpan.Days + "d " + upSpan.Hours + "h " + upSpan.Minutes + "m";
+                string uptimeStr = "Sin datos";
+                try
+                {
+                    DateTime boot = ManagementDateTimeConverter.ToDateTime(GetWmiStr(osInfo, "LastBootUpTime", ""));
+                    TimeSpan upSpan = DateTime.UtcNow - boot.ToUniversalTime();
+                    if (upSpan >= TimeSpan.Zero) uptimeStr = upSpan.Days + "d " + upSpan.Hours + "h " + upSpan.Minutes + "m";
+                }
+                catch (ArgumentException) { }
 
                 var netAdapters = new List<Dictionary<string, object>>();
                 try
@@ -2206,6 +2513,7 @@ namespace Blackwall
             sw.Stop();
             report["scannedAt"] = DateTime.Now.ToString("HH:mm:ss") + " (" + sw.ElapsedMilliseconds + " ms)";
             _hardware = report;
+            if (_activeTab == "hardware" && !_operations.Any(op => !op.Finished)) SetStatus("Auditoría de hardware completada", "Listo");
 
             var chassisDict = GetDict(_hardware, "chassis");
             if (_deviceBadgeText != null)
@@ -2214,13 +2522,18 @@ namespace Blackwall
                 _deviceBadgeText.ToolTip = _deviceBadgeText.Text;
             }
             AppendLog("Auditoría WMI nativa completada en " + sw.ElapsedMilliseconds + " ms.", "WMI-NATIVE");
-            SetStatus("● Hardware auditado en " + sw.ElapsedMilliseconds + " ms (100% Nativo C#)", "Listo");
 
         }
 
         private Task RefreshTweaksStateNativeAsync()
         {
             return RunReadAsync("tweaks", "Estado de optimizaciones", RefreshTweaksStateCoreAsync);
+        }
+
+        private Task RefreshTweaksAfterChangeAsync()
+        {
+            _tweakReadInvalidated = true;
+            return RefreshTweaksStateNativeAsync();
         }
 
         private async Task RefreshTweaksStateCoreAsync()
@@ -2230,30 +2543,354 @@ namespace Blackwall
                 await RefreshHardwareNativeAsync();
                 if (_hardware == null) throw new InvalidOperationException("Primero debe completarse la identificación del equipo para seleccionar optimizaciones compatibles.");
             }
-            await Task.Run(() =>
+            // All callers share one task. Only the dispatcher invalidates or publishes a pass,
+            // so a write during a scan forces a new pass before any caller resumes.
+            while (true)
             {
+                _tweakReadInvalidated = false;
                 var map = new Dictionary<string, bool>();
                 var partial = new HashSet<string>();
-                string scheme = null; // powercfg runs once per refresh, only if a tweak needs it
-                Func<string> activeScheme = () => scheme ?? (scheme = RunSystemToolDirect("powercfg.exe", "/getactivescheme"));
-                foreach (var t in _tweaks)
+                try
                 {
-                    string id = GetStr(t, "id");
-                    if (string.IsNullOrEmpty(id)) continue;
-                    if (IsPreference(t)) { map[id] = PreferenceOn(t, activeScheme); continue; }
-                    bool full = IsTweakActive(t, activeScheme);
-                    map[id] = full || IsTweakTouched(t, activeScheme);
-                    if (map[id] && !full) partial.Add(id);
+                    await Task.Run(() => WithPowercfgPass(() => ReadTweaksStatePass(map, partial)));
                 }
+                catch
+                {
+                    if (_tweakReadInvalidated) continue;
+                    throw;
+                }
+                if (_tweakReadInvalidated) continue;
                 _tweakStates = map;
                 _tweakPartial = partial;
-            });
+                return;
+            }
+        }
 
+        private bool ReadTweaksStatePass(Dictionary<string, bool> map, HashSet<string> partial)
+        {
+            Func<string> activeScheme = () => ReadPowercfg("/getactivescheme"); // once per pass, only if a tweak needs it
+            foreach (var t in _tweaks)
+            {
+                string id = GetStr(t, "id");
+                if (string.IsNullOrEmpty(id)) continue;
+                if (IsPreference(t)) { map[id] = PreferenceOn(t, activeScheme); continue; }
+                bool full = IsTweakActive(t, activeScheme);
+                map[id] = full || IsTweakTouched(t, activeScheme);
+                if (map[id] && !full) partial.Add(id);
+            }
+            return true;
         }
 
         private Task RefreshInstalledAppsNativeAsync()
         {
             return RunReadAsync("apps", "Inventario de aplicaciones", RefreshInstalledAppsCoreAsync);
+        }
+
+        internal static string TryResolveAccountSid(string accountName)
+        {
+            if (string.IsNullOrWhiteSpace(accountName)) return null;
+            try
+            {
+                var nt = new NTAccount(accountName);
+                var sid = (SecurityIdentifier)nt.Translate(typeof(SecurityIdentifier));
+                return sid != null ? sid.Value : null;
+            }
+            catch { return null; }
+        }
+
+        // When elevated under another admin account, HKCU points to that admin's hive rather than the interactive user's.
+        internal static List<KeyValuePair<RegistryKey, string>> GetUserUninstallRoots(string sessionAccount, Func<string, string> sidResolver)
+        {
+            var roots = new List<KeyValuePair<RegistryKey, string>>();
+            if (!string.IsNullOrEmpty(sessionAccount))
+            {
+                string sid = sidResolver != null ? sidResolver(sessionAccount) : TryResolveAccountSid(sessionAccount);
+                if (!string.IsNullOrEmpty(sid))
+                {
+                    roots.Add(new KeyValuePair<RegistryKey, string>(Registry.Users, sid + @"\Software\Microsoft\Windows\CurrentVersion\Uninstall"));
+                    roots.Add(new KeyValuePair<RegistryKey, string>(Registry.Users, sid + @"\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"));
+                }
+                return roots;
+            }
+            roots.Add(new KeyValuePair<RegistryKey, string>(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Uninstall"));
+            roots.Add(new KeyValuePair<RegistryKey, string>(Registry.CurrentUser, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"));
+            return roots;
+        }
+
+        internal static List<KeyValuePair<RegistryKey, string>> GetUserAppModelRoots(string sessionAccount, Func<string, string> sidResolver)
+        {
+            var roots = new List<KeyValuePair<RegistryKey, string>>();
+            const string relPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+            if (!string.IsNullOrEmpty(sessionAccount))
+            {
+                string sid = sidResolver != null ? sidResolver(sessionAccount) : TryResolveAccountSid(sessionAccount);
+                if (!string.IsNullOrEmpty(sid))
+                    roots.Add(new KeyValuePair<RegistryKey, string>(Registry.Users, sid + @"\" + relPath));
+                return roots;
+            }
+            roots.Add(new KeyValuePair<RegistryKey, string>(Registry.CurrentUser, relPath));
+            return roots;
+        }
+
+        private static void CollectAppxRegistryEntries(RegistryKey hive, string subKey, List<KeyValuePair<string, string>> entries)
+        {
+            try
+            {
+                using (var baseKey = hive.OpenSubKey(subKey))
+                {
+                    if (baseKey == null) return;
+                    foreach (string fullName in baseKey.GetSubKeyNames())
+                    {
+                        Match m = Regex.Match(fullName, @"^(.+?)_(\d+\.\d+\.\d+\.\d+)_[^_]+_[^_]*_[^_]+$");
+                        if (m.Success)
+                        {
+                            entries.Add(new KeyValuePair<string, string>(m.Groups[1].Value, m.Groups[2].Value));
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        internal static bool AppAppxMatches(Dictionary<string, object> app, string packageName)
+        {
+            object raw;
+            string pattern = app.TryGetValue("detectAppx", out raw) && raw != null ? Convert.ToString(raw) : "";
+            if (pattern.Length == 0 || string.IsNullOrEmpty(packageName)) return false;
+            return Regex.IsMatch(packageName, pattern, RegexOptions.IgnoreCase);
+        }
+
+        private static string DictStr(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return d != null && d.TryGetValue(k, out v) && v != null ? Convert.ToString(v) : "";
+        }
+
+        internal static bool DetectRegistryApp(Dictionary<string, object> app, out string version, Func<string, string, string, string> reader = null)
+        {
+            version = "";
+            string key = DictStr(app, "detectRegKey");
+            string valName = DictStr(app, "detectRegValue");
+            string matchPattern = DictStr(app, "detectRegMatch");
+            if (key.Length == 0 || valName.Length == 0) return false;
+            string hive = DictStr(app, "detectRegHive");
+            if (hive.Length == 0) hive = "HKLM";
+            string verValName = DictStr(app, "detectVersionValue");
+
+            string actual = null;
+            string verActual = null;
+            if (reader != null)
+            {
+                actual = reader(hive, key, valName);
+                if (verValName.Length > 0) verActual = reader(hive, key, verValName);
+            }
+            else
+            {
+                RegistryHive h = string.Equals(hive, "HKCU", StringComparison.OrdinalIgnoreCase) ? RegistryHive.CurrentUser : RegistryHive.LocalMachine;
+                foreach (RegistryView view in new[] { RegistryView.Registry64, RegistryView.Default })
+                {
+                    try
+                    {
+                        using (RegistryKey baseKey = RegistryKey.OpenBaseKey(h, view))
+                        using (RegistryKey rk = baseKey.OpenSubKey(key))
+                        {
+                            if (rk != null)
+                            {
+                                object v = rk.GetValue(valName);
+                                if (v != null)
+                                {
+                                    actual = Convert.ToString(v);
+                                    if (verValName.Length > 0)
+                                    {
+                                        object vv = rk.GetValue(verValName);
+                                        if (vv != null) verActual = Convert.ToString(vv);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            if (string.IsNullOrEmpty(actual)) return false;
+            if (matchPattern.Length > 0 && !Regex.IsMatch(actual, matchPattern, RegexOptions.IgnoreCase)) return false;
+            version = !string.IsNullOrEmpty(verActual) ? verActual : actual;
+            return true;
+        }
+
+        internal static List<string> InteractiveCommandDirs(string machinePath, string userPath, string profile, IDictionary<string, string> machine)
+        {
+            var variables = new Dictionary<string, string>(machine, StringComparer.OrdinalIgnoreCase);
+            foreach (string key in new[] { "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PATH" }) variables.Remove(key);
+            Func<string, string> expand = raw => Regex.Replace(raw ?? "", "%([^%]+)%", match =>
+            {
+                string value;
+                return variables.TryGetValue(match.Groups[1].Value, out value) ? value : match.Value;
+            });
+            profile = expand(profile);
+            if (!string.IsNullOrWhiteSpace(profile) && !profile.Contains("%"))
+            {
+                variables["USERPROFILE"] = profile;
+                variables["LOCALAPPDATA"] = Path.Combine(profile, @"AppData\Local");
+                variables["APPDATA"] = Path.Combine(profile, @"AppData\Roaming");
+            }
+            return ((machinePath ?? "") + ";" + (userPath ?? "")).Split(';')
+                .Select(part => expand(expand(part.Trim().Trim('"'))))
+                .Where(dir => !string.IsNullOrWhiteSpace(dir) && !dir.Contains("%") && Path.IsPathRooted(dir))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        private static string RawPathValue(RegistryKey key, string name)
+        {
+            return key == null ? null : key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+        }
+
+        internal static List<string> GetCommandSearchDirs(string sessionAccount)
+        {
+            if (sessionAccount != null)
+            {
+                string sid = TryResolveAccountSid(sessionAccount);
+                string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                var machine = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    { "SystemRoot", windows }, { "SystemDrive", Path.GetPathRoot(windows).TrimEnd('\\') },
+                    { "ProgramFiles", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) },
+                    { "ProgramFiles(x86)", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) }
+                };
+                using (var env = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+                using (var user = string.IsNullOrEmpty(sid) ? null : Registry.Users.OpenSubKey(sid + @"\Environment"))
+                using (var account = string.IsNullOrEmpty(sid) ? null : Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid))
+                {
+                    if (env != null) foreach (string key in env.GetValueNames()) machine[key] = RawPathValue(env, key) ?? "";
+                    return InteractiveCommandDirs(RawPathValue(env, "Path"), RawPathValue(user, "Path"), RawPathValue(account, "ProfileImagePath"), machine);
+                }
+            }
+            var dirs = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addDir = raw =>
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+                if (expanded.Length > 0 && seen.Add(expanded)) dirs.Add(expanded);
+            };
+            var targets = new[] { EnvironmentVariableTarget.Process, EnvironmentVariableTarget.Machine, EnvironmentVariableTarget.User };
+            foreach (var target in targets)
+            {
+                string pathEnv = Environment.GetEnvironmentVariable("PATH", target) ?? "";
+                foreach (string part in pathEnv.Split(';')) addDir(part);
+            }
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(localApp))
+            {
+                addDir(Path.Combine(localApp, @"Microsoft\WinGet\Links"));
+                addDir(Path.Combine(localApp, @"agy\bin"));
+            }
+            if (!string.IsNullOrEmpty(appData)) addDir(Path.Combine(appData, "npm"));
+            if (!string.IsNullOrEmpty(profile)) addDir(Path.Combine(profile, @".local\bin"));
+            return dirs;
+        }
+
+        internal static string DetectCommandInDirs(string commandName, IEnumerable<string> dirs)
+        {
+            if (string.IsNullOrWhiteSpace(commandName) || dirs == null) return null;
+            string[] exts = new[] { ".exe", ".cmd", ".ps1", ".bat" };
+            foreach (string dir in dirs)
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string ext in exts)
+                    {
+                        string candidate = Path.Combine(dir, commandName + ext);
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        internal static int RemoveInstalledFromSelection(HashSet<string> selectedApps, Dictionary<string, Dictionary<string, object>> installedApps)
+        {
+            return RemoveInstalledFromSelection(selectedApps, installedApps, null);
+        }
+
+        internal static int RemoveInstalledFromSelection(HashSet<string> selectedApps, Dictionary<string, Dictionary<string, object>> installedApps, Dictionary<string, Dictionary<string, object>> previousInstalledApps)
+        {
+            List<string> removed;
+            return RemoveInstalledFromSelection(selectedApps, installedApps, previousInstalledApps, out removed);
+        }
+
+        internal static int RemoveInstalledFromSelection(HashSet<string> selectedApps, Dictionary<string, Dictionary<string, object>> installedApps, Dictionary<string, Dictionary<string, object>> previousInstalledApps, out List<string> removedIds)
+        {
+            removedIds = new List<string>();
+            if (selectedApps == null || installedApps == null) return 0;
+            foreach (var entry in installedApps)
+            {
+                object raw;
+                bool isNowInstalled = entry.Value != null && entry.Value.TryGetValue("installed", out raw) && raw is bool && (bool)raw;
+                if (!isNowInstalled) continue;
+                bool wasAlreadyInstalled = false;
+                if (previousInstalledApps != null)
+                {
+                    Dictionary<string, object> prevEntry;
+                    object prevRaw;
+                    if (previousInstalledApps.TryGetValue(entry.Key, out prevEntry) && prevEntry != null && prevEntry.TryGetValue("installed", out prevRaw) && prevRaw is bool && (bool)prevRaw)
+                        wasAlreadyInstalled = true;
+                }
+                if (wasAlreadyInstalled) continue;
+                if (selectedApps.Remove(entry.Key)) removedIds.Add(entry.Key);
+            }
+            return removedIds.Count;
+        }
+
+        private void SyncAppSelectionVisuals(IEnumerable<string> uncheckedIds)
+        {
+            if (uncheckedIds != null)
+            {
+                foreach (string id in uncheckedIds)
+                {
+                    CheckBox chk;
+                    if (_appCheckboxes.TryGetValue(id, out chk) && chk != null)
+                        chk.IsChecked = false;
+                    Border card;
+                    if (_appCards.TryGetValue(id, out card) && card != null)
+                    {
+                        bool isInstalled = _installedApps.ContainsKey(id) && GetBool(_installedApps[id], "installed");
+                        if (isInstalled) card.BorderBrush = RiskLowText;
+                        else card.SetResourceReference(Border.BorderBrushProperty, "MaterialEdge");
+                    }
+                }
+            }
+            UpdateSoftwareBatchBar();
+        }
+
+        private void UpdateSoftwareBatchBar()
+        {
+            int count = _selectedApps.Count;
+            bool activeOp = _softwareCancel != null;
+            if (_upgradeAllButton != null) _upgradeAllButton.IsEnabled = !activeOp && _sessionAccount == null;
+            if (_installSelectedButton != null)
+            {
+                _installSelectedButton.Content = "Instalar (" + count + ")";
+                _installSelectedButton.IsEnabled = !activeOp;
+                _installSelectedButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (_clearSoftwareSelectionButton != null)
+                _clearSoftwareSelectionButton.Visibility = count > 0 && !activeOp ? Visibility.Visible : Visibility.Collapsed;
+            if (_softwareBatchSummary != null)
+            {
+                if (activeOp)
+                    _softwareBatchSummary.Text = _softwareInstallerRunning ? "Instalador en curso…" : "Descargando e instalando software…";
+                else
+                    _softwareBatchSummary.Text = count == 1 ? "1 aplicación seleccionada" : count + " aplicaciones seleccionadas";
+            }
+            if (_softwareBatchBar != null)
+                _softwareBatchBar.Visibility = (count > 0 || activeOp) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private async Task RefreshInstalledAppsCoreAsync()
@@ -2263,7 +2900,16 @@ namespace Blackwall
                 var foundEntries = new List<KeyValuePair<string, string>>();
                 CollectUninstallEntries(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", foundEntries);
                 CollectUninstallEntries(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", foundEntries);
-                CollectUninstallEntries(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Uninstall", foundEntries);
+                var userRoots = GetUserUninstallRoots(_sessionAccount, TryResolveAccountSid);
+                if (!string.IsNullOrEmpty(_sessionAccount) && userRoots.Count == 0)
+                    AppendLog("No se pudo resolver el SID de la cuenta interactiva (" + _sessionAccount + "); no se inspeccionaron apps instaladas por usuario.", "warn", "Instalación");
+                foreach (var userRoot in userRoots)
+                    CollectUninstallEntries(userRoot.Key, userRoot.Value, foundEntries);
+
+                var appxEntries = new List<KeyValuePair<string, string>>();
+                foreach (var appModelRoot in GetUserAppModelRoots(_sessionAccount, TryResolveAccountSid))
+                    CollectAppxRegistryEntries(appModelRoot.Key, appModelRoot.Value, appxEntries);
+                var commandDirs = GetCommandSearchDirs(_sessionAccount);
 
                 var appMap = new Dictionary<string, Dictionary<string, object>>();
                 foreach (var a in _apps)
@@ -2276,18 +2922,55 @@ namespace Blackwall
                         appMap[id] = new Dictionary<string, object> { { "installed", present }, { "version", present ? "Instalado" : "" } };
                         continue;
                     }
+                    string regVersion;
+                    if (DetectRegistryApp(a, out regVersion))
+                    {
+                        appMap[id] = new Dictionary<string, object> { { "installed", true }, { "version", regVersion } };
+                        continue;
+                    }
                     var app = a;
                     var match = foundEntries.FirstOrDefault(kv => AppNameMatches(app, kv.Key));
                     if (!string.IsNullOrEmpty(match.Key))
                     {
                         appMap[id] = new Dictionary<string, object> { { "installed", true }, { "version", match.Value } };
+                        continue;
                     }
-                    else
+                    var appxMatch = appxEntries.FirstOrDefault(kv => AppAppxMatches(app, kv.Key));
+                    if (!string.IsNullOrEmpty(appxMatch.Key))
                     {
-                        appMap[id] = new Dictionary<string, object> { { "installed", false }, { "version", "" } };
+                        appMap[id] = new Dictionary<string, object> { { "installed", true }, { "version", appxMatch.Value } };
+                        continue;
                     }
+                    string cmdName = GetStr(a, "detectCommand");
+                    if (cmdName.Length > 0)
+                    {
+                        string cmdPath = DetectCommandInDirs(cmdName, commandDirs);
+                        if (!string.IsNullOrEmpty(cmdPath))
+                        {
+                            string cmdVer = "CLI instalado";
+                            try
+                            {
+                                if (cmdPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string pv = FileVersionInfo.GetVersionInfo(cmdPath).ProductVersion;
+                                    if (!string.IsNullOrWhiteSpace(pv)) cmdVer = pv.Trim();
+                                }
+                            }
+                            catch { }
+                            appMap[id] = new Dictionary<string, object> { { "installed", true }, { "version", cmdVer } };
+                            continue;
+                        }
+                    }
+                    appMap[id] = new Dictionary<string, object> { { "installed", false }, { "version", "" } };
                 }
+                var previousInstalled = _installedApps;
                 _installedApps = appMap;
+                RunOnUi(() =>
+                {
+                    List<string> removedIds;
+                    if (RemoveInstalledFromSelection(_selectedApps, appMap, previousInstalled, out removedIds) > 0)
+                        SyncAppSelectionVisuals(removedIds);
+                });
             });
 
         }
@@ -2378,9 +3061,8 @@ namespace Blackwall
                     });
                 }
                 _restorePoints = list;
-                if (_restorePointRecord != null) CheckRecordedRestorePoint(); // the status line below must not trust the list alone
             });
-
+            if (_restorePointRecord != null) await VerifyRestorePointAsync(); // the status line must not trust the list alone
         }
 
         // ====================================================================
@@ -2422,61 +3104,157 @@ namespace Blackwall
             if (string.IsNullOrEmpty(exe)) throw new InvalidOperationException("WinGet no está disponible; reinstálala desde Microsoft Store o instala el Instalador de aplicaciones y reintenta.");
             string args = tool == "powershell" ? "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)) : command;
             int code;
-            string output = RunSystemToolDirect(exe, args, out code, 300000);
+            // A joint removal of many packages can take minutes; WinGet keeps its own 5-minute limit.
+            string output = RunSystemToolDirect(exe, args, out code, tool == "powershell" ? 900000 : 300000);
             return tool != "powershell" && code == -1978335189 ? output : RequireSuccessfulToolResult(exe, code, output);
         }
 
-        private Dictionary<string, object> ReadAppxPackage(string name, bool remove)
+        // APPX state known during one ExecuteTweakAsync only: the capture's joint read, then the joint removal's result.
+        private Dictionary<string, Dictionary<string, object>> _appxKnown;
+
+        private Dictionary<string, object> ReadAppxPackage(string name)
         {
-            if (!IsAllowedAppxPackage(name)) throw new InvalidOperationException("Paquete APPX protegido o no permitido: " + name);
-            string script = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; $name = '" + name + "'; "
-                + "$pkgs = @(Get-AppxPackage -Name $name -AllUsers -PackageTypeFilter Bundle,Main -ErrorAction Stop | Where-Object { $_.Name -eq $name } | Sort-Object -Property PackageFullName -Unique); "
-                + "$provs = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object { $_.DisplayName -eq $name } | Sort-Object -Property PackageName -Unique); ";
-            script += remove ? @"
-$removed = $false; $errors = @();
-foreach ($pkg in ($pkgs | Sort-Object -Property IsBundle -Descending)) {
-    try {
-        if (@(Get-AppxPackage -Name $name -AllUsers -PackageTypeFilter Bundle,Main -ErrorAction Stop | Where-Object { $_.PackageFullName -eq $pkg.PackageFullName }).Count -gt 0) {
-            Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop;
-            $removed = $true;
+            return ReadAppxPackages(new List<string> { name }, null)[name];
         }
-    } catch { $errors += $_.Exception.Message }
+
+        private static bool IsAppxState(Dictionary<string, object> state)
+        {
+            return state != null && state.ContainsKey("installed") && state.ContainsKey("provisioned") && state.ContainsKey("inventory");
+        }
+
+        // One PowerShell session for every package: the all-user and provisioned inventories are read once (and once
+        // more after removing). Only names in "remove" are removed; with remove == null nothing is, every name is read.
+        private Dictionary<string, Dictionary<string, object>> ReadAppxPackages(List<string> names, List<string> remove)
+        {
+            foreach (string name in names.Concat(remove ?? new List<string>()))
+                if (!IsAllowedAppxPackage(name)) throw new InvalidOperationException("Paquete APPX protegido o no permitido: " + name);
+            Func<IEnumerable<string>, string> list = items => "@(" + string.Join(", ", items.Select(n => "'" + n + "'")) + ")";
+            string script = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; $names = " + list(names) + "; $remove = " + list(remove ?? new List<string>()) + @";
+function Get-AppxState {
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $all = @(Get-AppxPackage -AllUsers -PackageTypeFilter Bundle,Main -ErrorAction Stop)
+    $allProvs = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+    $state = @{}
+    foreach ($name in $names) {
+        $pkgs = @($all | Where-Object { $_.Name -eq $name } | Sort-Object -Property PackageFullName -Unique)
+        $provs = @($allProvs | Where-Object { $_.DisplayName -eq $name } | Sort-Object -Property PackageName -Unique)
+        $currentUserInstalled = $false
+        $inventory = @(
+            foreach ($pkg in $pkgs) {
+                'package:' + $pkg.PackageFullName
+                foreach ($user in $pkg.PackageUserInformation) {
+                    if ($user.InstallState -eq 'Installed') {
+                        if ([string]$user.UserSecurityId -eq $sid) { $currentUserInstalled = $true }
+                        'registered:' + $pkg.PackageFullName + ':' + [string]$user.UserSecurityId
+                    }
+                }
+            }
+            foreach ($prov in $provs) { 'provisioned:' + $prov.PackageName }
+        )
+        $state[$name] = @{ pkgs = $pkgs; provs = $provs; report = @{ currentUserInstalled = $currentUserInstalled; installed = ($pkgs.Count -gt 0); provisioned = ($provs.Count -gt 0); inventory = (($inventory | Sort-Object) -join ';') } }
+    }
+    $state
 }
-foreach ($prov in $provs) {
-    try {
-        Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null;
-        $removed = $true;
-    } catch { $errors += $_.Exception.Message }
-}
-@{ removed = $removed; error = ($errors -join '; ') } | ConvertTo-Json -Compress
-" : @"
-$inventory = @(
-    foreach ($pkg in $pkgs) {
-        'package:' + $pkg.PackageFullName
-        foreach ($user in $pkg.PackageUserInformation) {
-            if ($user.InstallState -eq 'Installed') { 'registered:' + $pkg.PackageFullName + ':' + [string]$user.UserSecurityId }
+$before = Get-AppxState
+$out = @{}
+";
+            script += remove == null ? "foreach ($name in $names) { $out[$name] = $before[$name].report }\n" : @"
+foreach ($name in $names) {
+    $removed = $false; $errors = @()
+    if ($remove -contains $name) {
+        foreach ($pkg in ($before[$name].pkgs | Sort-Object -Property IsBundle -Descending)) {
+            try {
+                if (@(Get-AppxPackage -Name $name -AllUsers -PackageTypeFilter Bundle,Main -ErrorAction Stop | Where-Object { $_.PackageFullName -eq $pkg.PackageFullName }).Count -gt 0) {
+                    Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
+                    $removed = $true
+                }
+            } catch { $errors += $_.Exception.Message }
+        }
+        foreach ($prov in $before[$name].provs) {
+            try {
+                Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null
+                $removed = $true
+            } catch { $errors += $_.Exception.Message }
         }
     }
-    foreach ($prov in $provs) { 'provisioned:' + $prov.PackageName }
-)
-@{ installed = ($pkgs.Count -gt 0); provisioned = ($provs.Count -gt 0); inventory = (($inventory | Sort-Object) -join ';') } | ConvertTo-Json -Compress
+    $out[$name] = @{ before = $before[$name].report; removed = $removed; error = ($errors -join '; ') }
+}
+try {
+    $after = Get-AppxState
+    foreach ($name in $names) { $out[$name].after = $after[$name].report }
+} catch { foreach ($name in $names) { $out[$name].error = (@($out[$name].error, $_.Exception.Message) | Where-Object { $_ }) -join '; ' } }
 ";
-            var result = _json.Deserialize<Dictionary<string, object>>(_appxTool("powershell", script));
-            if (result == null || (remove ? !result.ContainsKey("removed") || !result.ContainsKey("error") : !result.ContainsKey("installed") || !result.ContainsKey("provisioned") || !result.ContainsKey("inventory")))
-                throw new InvalidOperationException("Windows no informó el estado del paquete " + name);
+            script += "$out | ConvertTo-Json -Compress -Depth 5\n";
+            var raw = _json.Deserialize<Dictionary<string, object>>(_appxTool("powershell", script));
+            var result = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in names)
+            {
+                object value;
+                var entry = raw != null && raw.TryGetValue(name, out value) ? value as Dictionary<string, object> : null;
+                bool valid = remove == null ? IsAppxState(entry)
+                    : entry != null && IsAppxState(entry.ContainsKey("before") ? entry["before"] as Dictionary<string, object> : null) && entry.ContainsKey("removed") && entry.ContainsKey("error")
+                        && (!entry.ContainsKey("after") || IsAppxState(entry["after"] as Dictionary<string, object>));
+                if (!valid) throw new InvalidOperationException("Windows no informó el estado del paquete " + name);
+                result[name] = entry;
+            }
             return result;
         }
 
-        private void FinishAppxRemoval(string name, bool removed)
+        // The capture reads every package of the tweak in one session; if that fails, each op reads its own.
+        private void LoadAppxBatch(IEnumerable<Dictionary<string, object>> ops)
         {
+            _appxKnown = null;
+            var names = ops.Where(o => GetStr(o, "type") == "appx_remove").Select(o => GetStr(o, "name")).Where(IsAllowedAppxPackage).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (names.Count == 0) return;
+            try { _appxKnown = ReadAppxPackages(names, null); }
+            catch (Exception ex) { AppendLog("La lectura conjunta de apps falló (" + ex.Message + "); se consultarán una por una.", "warn", "Optimización"); }
+        }
+
+        private Dictionary<string, object> PendingAppxCandidate(string name)
+        {
+            var entry = _changes.LastOrDefault();
+            return entry == null ? null : ConvertToDictList(entry["restoreOps"]).FirstOrDefault(o => GetStr(o, "type") == "appx_install" && GetStr(o, "name").Equals(name, StringComparison.OrdinalIgnoreCase) && GetBool(o, "pending"));
+        }
+
+        // Removes only packages whose reinstall record is already journaled; the rest are only read (before == after).
+        private Dictionary<string, Dictionary<string, object>> RemoveAppxPackages(List<string> names)
+        {
+            var remove = names.Where(n => PendingAppxCandidate(n) != null).ToList();
+            if (remove.Count > 0) return ReadAppxPackages(names, remove);
+            return ReadAppxPackages(names, null).ToDictionary(p => p.Key, p => new Dictionary<string, object> { { "before", p.Value }, { "after", p.Value }, { "removed", false }, { "error", "" } }, StringComparer.OrdinalIgnoreCase);
+        }
+
+        // The first appx_remove of a run removes every package of the tweak in one session; if that session fails,
+        // each package falls back to its own session.
+        private Dictionary<string, object> AppxRemovalResult(string name)
+        {
+            if (_appxKnown != null && _appxKnown.ContainsKey(name) && !_appxKnown[name].ContainsKey("before"))
+            {
+                try { _appxKnown = RemoveAppxPackages(_appxKnown.Keys.ToList()); }
+                catch (Exception ex) { _appxKnown = null; AppendLog("La eliminación conjunta de apps falló (" + ex.Message + "); se intentará una por una.", "warn", "Optimización"); }
+            }
+            Dictionary<string, object> known;
+            if (_appxKnown != null && _appxKnown.TryGetValue(name, out known) && known.ContainsKey("before")) return known;
+            return RemoveAppxPackages(new List<string> { name })[name];
+        }
+
+        private static bool AppxInventoryGone(string captured, string now)
+        {
+            return captured.Split(';').Where(s => s.Length > 0).Except(now.Split(';')).Any();
+        }
+
+        private void FinishAppxRemoval(string name, bool? removed)
+        {
+            if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(new Action(() => FinishAppxRemoval(name, removed))); return; }
             // The candidate was saved before the write. Keep only confirmed removals; pending candidates let an
             // interrupted process compare its saved presence with Windows before deciding whether to reinstall.
+            // null = indeterminate (final inventory unreadable): the record stays pending, neither confirmed nor dropped.
             var entry = _changes.LastOrDefault();
             if (entry == null) return;
             var restore = ConvertToDictList(entry["restoreOps"]);
             var candidate = restore.FirstOrDefault(o => GetStr(o, "type") == "appx_install" && GetStr(o, "name").Equals(name, StringComparison.OrdinalIgnoreCase) && GetBool(o, "pending"));
-            if (candidate == null) return;
-            if (removed) candidate["pending"] = false;
+            if (candidate == null || removed == null) return;
+            if (removed.Value) candidate["pending"] = false;
             else restore.Remove(candidate);
             entry["restoreOps"] = restore;
             SaveJournal();
@@ -2488,30 +3266,31 @@ $inventory = @(
             if (!IsAllowedAppxPackage(name)) throw new InvalidOperationException("Paquete APPX protegido o no permitido: " + name);
             if (type == "appx_remove")
             {
-                var before = ReadAppxPackage(name, false);
-                if (!GetBool(before, "installed") && !GetBool(before, "provisioned")) { FinishAppxRemoval(name, false); return; }
-                var entry = _changes.LastOrDefault();
-                if (entry == null || !ConvertToDictList(entry["restoreOps"]).Any(o => GetStr(o, "type") == "appx_install" && GetStr(o, "name").Equals(name, StringComparison.OrdinalIgnoreCase) && GetBool(o, "pending")))
-                    throw new InvalidOperationException("No se guardó la recuperación de " + name + "; no se quitó la app. Reintenta el ajuste.");
-                var result = ReadAppxPackage(name, true);
-                bool removed = GetBool(result, "removed");
-                if (!removed && GetStr(result, "error").Length > 0)
-                    removed = GetStr(before, "inventory").Split(';').Where(s => s.Length > 0).Except(GetStr(ReadAppxPackage(name, false), "inventory").Split(';')).Any();
+                var candidate = PendingAppxCandidate(name);
+                var result = AppxRemovalResult(name);
+                var before = (Dictionary<string, object>)result["before"];
+                var after = result.ContainsKey("after") ? (Dictionary<string, object>)result["after"] : null;
+                bool present = GetBool(before, "installed") || GetBool(before, "provisioned");
+                if (present && candidate == null) throw new InvalidOperationException("No se guardó la recuperación de " + name + "; no se quitó la app. Reintenta el ajuste.");
+                // Confirmed only with positive evidence: the cmdlet's own marker or a captured registration now gone.
+                // An unreadable final inventory keeps the record pending, so the revert re-checks Windows first.
+                bool? removed = candidate == null ? false
+                    : GetBool(result, "removed") || (after != null && AppxInventoryGone(GetStr(candidate, "inventory") + ";" + GetStr(before, "inventory"), GetStr(after, "inventory"))) ? true
+                    : after == null ? (bool?)null : false;
                 FinishAppxRemoval(name, removed);
                 if (GetStr(result, "error").Length > 0) throw new InvalidOperationException(GetStr(result, "error"));
-                var after = ReadAppxPackage(name, false);
-                if (GetBool(after, "installed") || GetBool(after, "provisioned")) throw new InvalidOperationException("Windows todavía registra o aprovisiona " + name);
+                if (after != null && (GetBool(after, "installed") || GetBool(after, "provisioned"))) throw new InvalidOperationException("Windows todavía registra o aprovisiona " + name);
                 return;
             }
             if (GetBool(op, "pending"))
             {
-                var now = ReadAppxPackage(name, false);
-                if (op.ContainsKey("inventory") && !GetStr(op, "inventory").Split(';').Where(s => s.Length > 0).Except(GetStr(now, "inventory").Split(';')).Any()) return;
+                var now = ReadAppxPackage(name);
+                if (op.ContainsKey("inventory") && !AppxInventoryGone(GetStr(op, "inventory"), GetStr(now, "inventory"))) return;
             }
             string storeId = AppxStoreIds[name];
             if (string.IsNullOrEmpty(storeId)) { AppendLog(name + ": reinstálala desde Microsoft Store (sin ID confirmado).", "warn", "Optimización"); return; }
             _appxTool("winget", "install --id \"" + storeId + "\" --source msstore --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity");
-            if (!GetBool(ReadAppxPackage(name, false), "installed")) throw new InvalidOperationException("Microsoft Store no confirmó la reinstalación de " + name);
+            if (!GetBool(ReadAppxPackage(name), "currentUserInstalled")) throw new InvalidOperationException("Microsoft Store no confirmó la reinstalación de " + name + " para tu cuenta.");
         }
 
         private async Task ExecuteTweakAsync(Dictionary<string, object> tweak, bool apply)
@@ -2527,7 +3306,7 @@ $inventory = @(
             string unmet = apply && !id.StartsWith(StartupChangePrefix) ? UnmetRequirement(tweak) : null;
             if (unmet != null) throw new InvalidOperationException("«" + shortTitle + "» no es compatible con este equipo: " + unmet + ". No se cambió nada.");
             if (apply && IsFrozen(tweak)) throw new InvalidOperationException("Ceito está en pausa: sus ajustes solo se pueden revertir. No se cambió nada.");
-            if (apply && _sessionAccount != null && TouchesUserHive(tweak))
+            if (_sessionAccount != null && (TouchesUserHive(tweak) || recorded.Any(TouchesUserHive)))
                 throw new InvalidOperationException("«" + shortTitle + "» cambia ajustes de tu usuario, pero Blackwall se abrió con otra cuenta (" + WindowsIdentity.GetCurrent().Name + "): se aplicaría a esa cuenta y no a " + _sessionAccount + ". No se cambió nada.");
             var transfers = new List<Action>();
             if (recorded.Count > 0) opsList = StartServicesLast(RestoreOpsFor(recorded, out transfers));
@@ -2556,19 +3335,30 @@ $inventory = @(
                 StepOperation(activity, "Guardando los valores actuales para poder revertirlo");
                 try
                 {
-                    var restoreOps = await Task.Run(() =>
+                    var restoreOps = await Task.Run(() => WithPowercfgPass(() =>
                     {
+                        LoadAppxBatch(opsList);
                         var captured = new List<Dictionary<string, object>>();
-                        foreach (var op in opsList) captured.InsertRange(0, CaptureRestoreOps(op));
+                        foreach (var op in opsList.ToList())
+                        {
+                            var before = CaptureRestoreOps(op);
+                            if (before.Count == 0 && (ServiceStartName(op) != null || GetStr(op, "type") == "service_stop")) opsList.Remove(op);
+                            captured.InsertRange(0, before);
+                        }
                         return StartServicesLast(captured);
-                    });
+                    }));
                     entry = new Dictionary<string, object> { { "id", apply ? id : id + "#restablecer" }, { "title", apply ? shortTitle : "Restablecer «" + shortTitle + "» (valores del catálogo)" }, { "at", DateTime.Now.ToString("yyyy-MM-dd HH:mm") }, { "restoreOps", restoreOps } };
-                    _changes.Add(entry);
-                    try { SaveJournal(); }
-                    catch { _changes.Remove(entry); throw; }
+                    if (opsList.Count == 0) entry = null;
+                    else
+                    {
+                        _changes.Add(entry);
+                        try { SaveJournal(); }
+                        catch { _changes.Remove(entry); throw; }
+                    }
                 }
                 catch (Exception ex)
                 {
+                    _appxKnown = null;
                     string error = "No se cambió nada: no se pudo guardar el estado anterior (" + ex.Message + ")";
                     CompleteOperation(activity, false, shortTitle + ": " + error);
                     throw new InvalidOperationException(error);
@@ -2580,19 +3370,41 @@ $inventory = @(
             var failures = new List<string>();
             await Task.Run(() =>
             {
-                foreach (var op in opsList)
+                var missingServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
                 {
-                    StepOperation(activity, DescribeTweakOperation(op));
-                    try { RunTweakOperation(op); LogOperation(apply ? "APLICAR" : recorded.Count > 0 ? "REVERTIR (valor guardado)" : "REVERTIR (valor de Windows)", id, op, null); }
-                    catch (Exception ex)
+                    foreach (var op in opsList)
                     {
-                        LogOperation(apply ? "APLICAR" : "REVERTIR", id, op, ex);
-                        bool tolerated = GetBool(op, "allowFailure");
-                        string reason = ex.Message.Split(new[] { (char)13, (char)10 }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? ex.GetType().Name;
-                        AppendLog(DescribeTweakOperation(op) + (tolerated ? " (ya estaba hecho): " : " falló: ") + reason, tolerated ? "info" : "warn", "Optimización");
-                        if (!tolerated) failures.Add(DescribeTweakOperation(op) + ": " + reason);
+                        if (GetStr(op, "type") == "service_stop" && missingServices.Contains(GetStr(op, "name"))) continue;
+                        StepOperation(activity, DescribeTweakOperation(op));
+                        try
+                        {
+                            if (!RunTweakOperation(op))
+                            {
+                                string service = ServiceStartName(op);
+                                missingServices.Add(service);
+                                if (entry != null)
+                                {
+                                    var restore = (List<Dictionary<string, object>>)entry["restoreOps"];
+                                    DiscardMissingService(restore, service);
+                                    if (restore.Count == 0) { _changes.Remove(entry); entry = null; }
+                                    SaveJournal();
+                                }
+                                continue;
+                            }
+                            LogOperation(apply ? "APLICAR" : recorded.Count > 0 ? "REVERTIR (valor guardado)" : "REVERTIR (valor de Windows)", id, op, null);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogOperation(apply ? "APLICAR" : "REVERTIR", id, op, ex);
+                            bool tolerated = GetBool(op, "allowFailure");
+                            string reason = ex.Message.Split(new[] { (char)13, (char)10 }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? ex.GetType().Name;
+                            AppendLog(DescribeTweakOperation(op) + (tolerated ? " (ya estaba hecho): " : " falló: ") + reason, tolerated ? "info" : "warn", "Optimización");
+                            if (!tolerated) failures.Add(DescribeTweakOperation(op) + ": " + reason);
+                        }
                     }
                 }
+                finally { _appxKnown = null; } // never reused by a later run
             });
 
             bool appxTweak = opsList.Any(o => GetStr(o, "type") == "appx_remove" || GetStr(o, "type") == "appx_install");
@@ -2624,7 +3436,9 @@ $inventory = @(
             if (failures.Count > 0)
             {
                 // Never report success for a change Windows rejected: re-read the real state and surface the error.
-                _tweakStates[id] = await Task.Run(() => IsTweakActive(tweak));
+                bool active = await Task.Run(() => IsTweakActive(tweak));
+                _tweakReadInvalidated = true;
+                _tweakStates[id] = active;
                 if (appxTweak && await Task.Run(() => IsTweakTouched(tweak)))
                 {
                     _tweakStates[id] = true;
@@ -2646,16 +3460,18 @@ $inventory = @(
                 try { SaveJournal(); } catch (Exception ex) { AppendLog("No se pudo actualizar el registro de cambios: " + ex.Message, "warn", "Seguridad"); }
             }
             CompleteOperation(activity, true, shortTitle + (apply ? ": aplicada" : recorded.Count > 0 ? ": valores anteriores restaurados" : ": revertida") + " (" + opsList.Count + " cambios)");
-            _tweakStates[id] = apply || (recorded.Count > 0 && await Task.Run(() => IsTweakActive(tweak)));
+            bool nowActive = apply || (recorded.Count > 0 && await Task.Run(() => IsTweakActive(tweak)));
+            _tweakReadInvalidated = true;
+            _tweakStates[id] = nowActive;
             _tweakPartial.Remove(id);
             SetStatus("● " + (apply ? "Aplicado: " : "Revertido: ") + title, "Listo");
             Dispatcher.Invoke(() =>
             {
                 if (_tweakCardUpdaters.ContainsKey(id))
                 {
-                    _tweakCardUpdaters[id](apply);
+                    _tweakCardUpdaters[id](_tweakStates[id]);
                 }
-                else
+                else if (!IsPreference(tweak))
                 {
                     RenderCurrentTab();
                 }
@@ -2684,7 +3500,12 @@ $inventory = @(
 
         private RegistryKey TweakHive(Dictionary<string, object> op)
         {
-            return GetStr(op, "hive") == "HKLM" ? Registry.LocalMachine : Registry.CurrentUser;
+            switch (GetStr(op, "hive"))
+            {
+                case "HKLM": return Registry.LocalMachine;
+                case "HKCU": return Registry.CurrentUser;
+                default: throw new InvalidDataException("Raíz de registro no admitida.");
+            }
         }
 
         // REG_DWORD is 32-bit unsigned on disk; catalog values above int.MaxValue (0x80000001...) must wrap, not become 0.
@@ -2695,17 +3516,39 @@ $inventory = @(
             return raw > int.MaxValue ? unchecked((int)(uint)raw) : (int)raw;
         }
 
+        private static string ServiceStartName(Dictionary<string, object> op)
+        {
+            if (DictStr(op, "hive") != "HKLM" || !DictStr(op, "name").Equals("Start", StringComparison.OrdinalIgnoreCase)) return null;
+            var match = Regex.Match(DictStr(op, "key"), @"^SYSTEM\\CurrentControlSet\\Services\\([^\\]+)\z", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups[1].Value : null;
+        }
+
+        private static bool IsServiceStartDelete(Dictionary<string, object> op)
+        {
+            return DictStr(op, "type") == "reg_delete" && ServiceStartName(op) != null;
+        }
+
+        internal static void DiscardMissingService(List<Dictionary<string, object>> restore, string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            restore.RemoveAll(o => name.Equals(ServiceStartName(o), StringComparison.OrdinalIgnoreCase)
+                || (DictStr(o, "type") == "service_start" && name.Equals(DictStr(o, "name"), StringComparison.OrdinalIgnoreCase)));
+        }
+
         // Some keys refuse writes even to an administrator (a system-protected policy, an organisation's policy or
         // an antivirus): .NET only says "Intento de realizar una operación no válida", so name the key and the cause.
         // A write Windows accepts but does not keep (a policy, Tamper Protection or an antivirus puts it back) is a
         // failure: the value is read again and must be exactly what was written.
-        private void RunTweakOperation(Dictionary<string, object> op)
+        private bool RunTweakOperation(Dictionary<string, object> op)
         {
+            if (_sessionAccount != null && IsUserOperation(op)) throw new InvalidOperationException("Blackwall se abrió con otra cuenta.");
             try { RunTweakOperationCore(op); }
             catch (UnauthorizedAccessException ex) { throw AccessRefused(op, ex); }
             catch (System.Security.SecurityException ex) { throw AccessRefused(op, ex); }
+            catch (System.ComponentModel.Win32Exception ex) { if (IsServiceMissing(ex) && ServiceStartName(op) != null) return false; throw; }
             if (OperationHolds(op) == false)
                 throw new InvalidOperationException("Windows no conservó el cambio (ahora: " + CurrentValue(op) + "); puede impedirlo una directiva de la organización o un antivirus");
+            return true;
         }
 
         // True/false for registry ops (exact data and type); null when the op has nothing to read back here.
@@ -2768,6 +3611,15 @@ $inventory = @(
             {
                 RegistryValueKind kind;
                 object data = RegistryData(op, out kind);
+                string config = ServiceStartCommand(op, data, kind);
+                if (config != null)
+                {
+                    int code;
+                    string output = RunSystemToolDirect("sc.exe", config, out code, 30000);
+                    if (code == 1060) throw new System.ComponentModel.Win32Exception(code);
+                    if (code != 0) throw new InvalidOperationException("No se pudo configurar el servicio (" + code + "): " + output);
+                    return;
+                }
                 if (RegistryValueIs(op, data, kind)) return;
                 using (var k = TweakHive(op).CreateSubKey(GetStr(op, "key"), true))
                 {
@@ -2777,6 +3629,7 @@ $inventory = @(
             }
             else if (type == "reg_delete")
             {
+                if (IsServiceStartDelete(op)) throw new InvalidDataException("No se puede eliminar el valor Start de un servicio.");
                 using (var probe = TweakHive(op).OpenSubKey(GetStr(op, "key")))
                     if (probe == null || !probe.GetValueNames().Contains(GetStr(op, "name"), StringComparer.OrdinalIgnoreCase)) return;
                 using (var k = TweakHive(op).OpenSubKey(GetStr(op, "key"), true))
@@ -2796,13 +3649,12 @@ $inventory = @(
             }
             else if (type == "service_stop")
             {
-                ControlServiceViaWmi(GetStr(op, "name"), "StopService"); // best effort: persistence comes from the Start value in the same tweak
+                StopServiceBestEffort(GetStr(op, "name")); // persistence comes from the Start value in the same tweak
             }
             else if (type == "service_start")
             {
                 // Restoring a running service must really start it; a failure keeps the change journaled.
-                uint started = ControlServiceViaWmi(GetStr(op, "name"), "StartService");
-                if (started != 0 && started != 10) throw new InvalidOperationException("el servicio " + GetStr(op, "name") + " no se pudo iniciar (código WMI " + started + ")");
+                StartServiceAndWait(GetStr(op, "name"));
             }
             else throw new NotSupportedException("Tipo de operación desconocido: " + type);
         }
@@ -2856,13 +3708,26 @@ $inventory = @(
             var restore = new List<Dictionary<string, object>>();
             if (type == "appx_remove")
             {
-                var before = ReadAppxPackage(GetStr(op, "name"), false);
+                string name = GetStr(op, "name");
+                if (!IsAllowedAppxPackage(name)) throw new InvalidOperationException("Paquete APPX protegido o no permitido: " + name);
+                Dictionary<string, object> before;
+                if (_appxKnown == null || !_appxKnown.TryGetValue(name, out before) || !IsAppxState(before)) before = ReadAppxPackage(name);
                 if (GetBool(before, "installed") || GetBool(before, "provisioned"))
                     restore.Add(new Dictionary<string, object> { { "type", "appx_install" }, { "name", GetStr(op, "name") }, { "pending", true }, { "inventory", GetStr(before, "inventory") } });
             }
             else if (type == "appx_restore") { }
-            else if (type == "reg_dword" || type == "reg_sz" || type == "reg_delete" || type == "reg_value") restore.Add(CaptureRegistryValue(GetStr(op, "hive"), GetStr(op, "key"), GetStr(op, "name")));
-            else if (type == "service_stop") { if (ServiceRunning(GetStr(op, "name"))) restore.Add(new Dictionary<string, object> { { "type", "service_start" }, { "name", GetStr(op, "name") } }); }
+            else if (type == "reg_dword" || type == "reg_sz" || type == "reg_delete" || type == "reg_value")
+            {
+                string service = ServiceStartName(op);
+                if (service != null && !ReadServiceStatus(service).HasValue) return restore;
+                var previous = CaptureRegistryValue(GetStr(op, "hive"), GetStr(op, "key"), GetStr(op, "name"));
+                if (!IsServiceStartDelete(previous)) restore.Add(previous);
+            }
+            else if (type == "service_stop")
+            {
+                var status = ReadServiceStatus(GetStr(op, "name"));
+                if (status.HasValue && CanStopService(status.Value)) restore.Add(new Dictionary<string, object> { { "type", "service_start" }, { "name", GetStr(op, "name") } });
+            }
             else if (type == "powercfg") restore.AddRange(CapturePowerState(GetStr(op, "args")));
             else if (type == "reg_delete_tree") restore.AddRange(CaptureRegistryTree(GetStr(op, "hive"), GetStr(op, "key")));
             else throw new NotSupportedException("no se puede guardar el estado previo de «" + DescribeTweakOperation(op) + "»");
@@ -2906,9 +3771,33 @@ $inventory = @(
 
         private static readonly Regex SchemeGuidPattern = new Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
+        // Read-only powercfg answers memoized for one pass (Revisar estados or the capture before applying): the
+        // active plan and each /qh (AC and DC come from the same query). Null outside a pass, so nothing goes stale.
+        [ThreadStatic] private static Dictionary<string, string> _powercfgPass;
+
+        private Func<string, string> _powercfgReader = null; // null = the real powercfg.exe; the self-check injects a counter
+
+        private string ReadPowercfg(string args)
+        {
+            string output;
+            if (_powercfgPass != null && _powercfgPass.TryGetValue(args, out output)) return output;
+            output = _powercfgReader != null ? _powercfgReader(args) : RunSystemToolDirect("powercfg.exe", args);
+            if (_powercfgPass != null) _powercfgPass[args] = output;
+            return output;
+        }
+
+        // Runs one read pass with the memo on; the memo is always dropped afterwards, even on failure.
+        private static T WithPowercfgPass<T>(Func<T> pass)
+        {
+            var outer = _powercfgPass; // a nested pass gets its own memo and hands the outer one back
+            _powercfgPass = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try { return pass(); }
+            finally { _powercfgPass = outer; }
+        }
+
         private string ActiveSchemeGuid()
         {
-            Match match = SchemeGuidPattern.Match(RunSystemToolDirect("powercfg.exe", "/getactivescheme"));
+            Match match = SchemeGuidPattern.Match(ReadPowercfg("/getactivescheme"));
             if (!match.Success) throw new InvalidOperationException("powercfg no informó el plan de energía activo");
             return match.Value;
         }
@@ -2916,7 +3805,7 @@ $inventory = @(
         // /qh also lists hidden settings and ends each one with its current AC and DC index, in that order.
         private long ReadPowerIndex(string scheme, string subgroup, string setting, bool ac)
         {
-            MatchCollection values = Regex.Matches(RunSystemToolDirect("powercfg.exe", "/qh " + scheme + " " + subgroup + " " + setting), "0x[0-9a-fA-F]{8}");
+            MatchCollection values = Regex.Matches(ReadPowercfg("/qh " + scheme + " " + subgroup + " " + setting), "0x[0-9a-fA-F]{8}");
             if (values.Count < 2) throw new InvalidOperationException("powercfg no informó el valor actual de " + setting);
             return Convert.ToInt64(values[values.Count - (ac ? 2 : 1)].Value, 16);
         }
@@ -2943,7 +3832,7 @@ $inventory = @(
             }
             else if (verb == "/duplicatescheme" && p.Length == 3)
             {
-                if (RunSystemToolDirect("powercfg.exe", "/list").IndexOf(p[2], StringComparison.OrdinalIgnoreCase) < 0) power("/delete " + p[2], true);
+                if (ReadPowercfg("/list").IndexOf(p[2], StringComparison.OrdinalIgnoreCase) < 0) power("/delete " + p[2], true);
             }
             else if ((verb == "/setacvalueindex" || verb == "/setdcvalueindex") && p.Length == 5)
             {
@@ -2976,13 +3865,35 @@ $inventory = @(
             return new Dictionary<string, object> { { "type", "powercfg" }, { "args", "/hibernate " + (enabled == 1 ? "on" : "off") }, { "allowFailure", false } };
         }
 
-        private bool ServiceRunning(string serviceName)
+        // ServiceController talks to the SCM directly (no WMI round trip). Fully qualified on purpose:
+        // System.ServiceProcess.TimeoutException would clash with System.TimeoutException.
+        // Only "not installed" counts as absent; access denied or an unreadable state stops the capture, so the
+        // tweak changes nothing instead of losing the record that the service has to be started again.
+        internal static bool CanStopService(System.ServiceProcess.ServiceControllerStatus status)
         {
-            using (var searcher = new ManagementObjectSearcher("SELECT State FROM Win32_Service WHERE Name='" + serviceName.Replace("'", "") + "'"))
-            using (var results = searcher.Get())
-                foreach (ManagementObject svc in results)
-                    using (svc) return Convert.ToString(svc["State"]) == "Running";
-            return false;
+            return status == System.ServiceProcess.ServiceControllerStatus.Running
+                || status == System.ServiceProcess.ServiceControllerStatus.StartPending
+                || status == System.ServiceProcess.ServiceControllerStatus.ContinuePending;
+        }
+
+        private System.ServiceProcess.ServiceControllerStatus? ReadServiceStatus(string serviceName)
+        {
+            try
+            {
+                using (var sc = new System.ServiceProcess.ServiceController(serviceName))
+                    return sc.Status;
+            }
+            catch (Exception ex)
+            {
+                if (IsServiceMissing(ex)) return null;
+                throw new InvalidOperationException("No se pudo leer el estado del servicio " + serviceName + " (" + ex.Message + "); no se cambió nada.", ex);
+            }
+        }
+
+        internal static bool IsServiceMissing(Exception ex)
+        {
+            var win32 = (ex == null ? null : ex.InnerException ?? ex) as System.ComponentModel.Win32Exception;
+            return win32 != null && win32.NativeErrorCode == 1060; // ERROR_SERVICE_DOES_NOT_EXIST
         }
 
         private readonly object _changeLogLock = new object();
@@ -3078,8 +3989,10 @@ $inventory = @(
                     string name = GetStr(op, "name");
                     if (!IsAllowedAppxPackage(name)) return "paquete no permitido";
                     if (type == "appx_install" && string.IsNullOrEmpty(AppxStoreIds[name])) return name + ": reinstálala desde Microsoft Store";
-                    var state = ReadAppxPackage(name, false);
-                    bool matches = type == "appx_remove" ? !GetBool(state, "installed") && !GetBool(state, "provisioned") : GetBool(state, "installed");
+                    // Right after a joint removal its own re-read is the answer: no extra session per app.
+                    Dictionary<string, object> known;
+                    var state = type == "appx_remove" && _appxKnown != null && _appxKnown.TryGetValue(name, out known) && known.ContainsKey("after") ? (Dictionary<string, object>)known["after"] : ReadAppxPackage(name);
+                    bool matches = type == "appx_remove" ? !GetBool(state, "installed") && !GetBool(state, "provisioned") : GetBool(state, "currentUserInstalled");
                     return matches ? "verificado" : "NO COINCIDE: " + name;
                 }
                 bool? holds = type == "reg_delete" ? null : OperationHolds(op);
@@ -3442,15 +4355,15 @@ $inventory = @(
             finally { EndSystemChange(); RenderCurrentTab(); }
         }
 
-        private UIElement BuildStartupCard()
+        private bool _startupExpanded;
+
+        private UIElement BuildStartupEntries()
         {
-            Border card = CreateCardContainer();
-            card.Margin = new Thickness(0, 0, 0, 14);
             var stack = new StackPanel();
             List<Dictionary<string, object>> entries;
             try { entries = ReadStartupEntries(); }
             catch (Exception ex) { entries = new List<Dictionary<string, object>>(); AppendLog("No se pudieron leer los programas de inicio: " + ex.Message, "warn", "Sistema"); }
-            stack.Children.Add(new TextBlock { Text = "Programas de inicio · " + entries.Count(e => GetBool(e, "enabled")) + " de " + entries.Count + " se abren con Windows", Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 14 });
+            stack.Children.Add(new TextBlock { Text = entries.Count(e => GetBool(e, "enabled")) + " de " + entries.Count + " se abren con Windows", Foreground = TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 12.5, Margin = new Thickness(0, 10, 0, 0) });
             stack.Children.Add(new TextBlock { Text = "Usa el mismo interruptor que el Administrador de tareas (Microsoft no documenta su formato): no borra nada y se puede revertir con «Revertir todo». Antes se comprueba el punto de restauración.", Foreground = TextSecondary, FontSize = 12.3, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 8) });
             if (_sessionAccount != null)
             {
@@ -3487,8 +4400,7 @@ $inventory = @(
                 row.Children.Add(text);
                 stack.Children.Add(row);
             }
-            card.Child = stack;
-            return card;
+            return stack;
         }
 
         // ── Liberar espacio ──
@@ -3652,23 +4564,21 @@ $inventory = @(
                     {
                         string[] p = GetStr(op, "args").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
                         if (p.Length == 2 && p[0].Equals("/setactive", StringComparison.OrdinalIgnoreCase) && !p[1].Equals("scheme_current", StringComparison.OrdinalIgnoreCase)
-                            && (activeScheme ?? (() => RunSystemToolDirect("powercfg.exe", "/getactivescheme")))().IndexOf(p[1], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                            && (activeScheme ?? (() => ReadPowercfg("/getactivescheme")))().IndexOf(p[1], StringComparison.OrdinalIgnoreCase) >= 0) return true;
                         // A plan value left at Blackwall's number (and Windows' own number is different) still counts.
                         if (p.Length == 5 && (p[0].Equals("/setacvalueindex", StringComparison.OrdinalIgnoreCase) || p[0].Equals("/setdcvalueindex", StringComparison.OrdinalIgnoreCase)))
                         {
                             var windows = undo.FirstOrDefault(u => GetStr(u, "type") == "powercfg" && GetStr(u, "args").StartsWith(p[0] + " ", StringComparison.OrdinalIgnoreCase) && GetStr(u, "args").IndexOf(p[3], StringComparison.OrdinalIgnoreCase) >= 0);
                             if (windows == null || GetStr(windows, "args").EndsWith(" " + p[4])) continue;
-                            string scheme = p[1].Equals("scheme_current", StringComparison.OrdinalIgnoreCase) ? SchemeGuidPattern.Match((activeScheme ?? (() => RunSystemToolDirect("powercfg.exe", "/getactivescheme")))()).Value : p[1];
+                            string scheme = p[1].Equals("scheme_current", StringComparison.OrdinalIgnoreCase) ? SchemeGuidPattern.Match((activeScheme ?? (() => ReadPowercfg("/getactivescheme")))()).Value : p[1];
                             if (ReadPowerIndex(scheme, p[2], p[3], p[0].StartsWith("/setac", StringComparison.OrdinalIgnoreCase)) == Convert.ToInt64(p[4], System.Globalization.CultureInfo.InvariantCulture)) return true;
                         }
                         continue;
                     }
-                    if (type != "reg_dword" && type != "reg_sz") continue;
+                    if (type != "reg_dword" && type != "reg_sz" && type != "reg_value") continue;
                     var restore = undo.FirstOrDefault(u => GetStr(u, "hive") == GetStr(op, "hive") && GetStr(u, "key").Equals(GetStr(op, "key"), StringComparison.OrdinalIgnoreCase) && GetStr(u, "name").Equals(GetStr(op, "name"), StringComparison.OrdinalIgnoreCase));
                     if (restore == null || (GetStr(restore, "type") != "reg_delete" && GetStr(restore, "value") == GetStr(op, "value"))) continue;
-                    bool holds = type == "reg_dword" ? CheckRegDword(TweakHive(op), GetStr(op, "key"), GetStr(op, "name"), ToRegistryDword(op["value"]))
-                        : CheckRegString(TweakHive(op), GetStr(op, "key"), GetStr(op, "name"), GetStr(op, "value"));
-                    if (holds) return true;
+                    if (OperationHolds(op) == true) return true;
                 }
                 catch (Exception) { } // unreadable means "not shown as Blackwall's", never as applied
             }
@@ -3678,29 +4588,28 @@ $inventory = @(
         // Active only when every verifiable change of applyOps is present, so a half-applied tweak is not shown as active.
         private bool IsTweakActive(Dictionary<string, object> t, Func<string> activeScheme = null)
         {
+            string id = GetStr(t, "id");
+            if ((id == "laptop_hibernation_fast_boot" || id == "debloat_onedrive_autostart") && !_changes.Any(c => GetStr(c, "id") == id)) return false;
             if (ConvertToDictList(t.ContainsKey("applyOps") ? t["applyOps"] : null).Any(o => GetStr(o, "type") == "appx_remove"))
                 return _changes.Any(c => GetStr(c, "id") == GetStr(t, "id") && GetBool(c, "appxComplete"));
             int checkedOps = 0;
+            // A value equal to Windows' own (the undo's) proves nothing, as in IsTweakTouched: it only counts when a
+            // current (not retired) tweak has nothing else to verify, i.e. that value is its whole purpose.
+            var undo = t.ContainsKey("undoOps") ? ConvertToDictList(t["undoOps"]) : new List<Dictionary<string, object>>();
+            var sameAsWindows = new List<bool>();
             foreach (var op in t.ContainsKey("applyOps") ? ConvertToDictList(t["applyOps"]) : new List<Dictionary<string, object>>())
             {
                 string type = GetStr(op, "type");
                 bool? matches = null;
+                bool same = (type == "reg_dword" || type == "reg_sz" || type == "reg_value") && undo.Any(u => GetStr(u, "type") != "reg_delete" && GetStr(u, "hive") == GetStr(op, "hive")
+                    && GetStr(u, "key").Equals(GetStr(op, "key"), StringComparison.OrdinalIgnoreCase) && GetStr(u, "name").Equals(GetStr(op, "name"), StringComparison.OrdinalIgnoreCase) && GetStr(u, "value") == GetStr(op, "value"));
                 try
                 {
-                if (type == "reg_dword") matches = CheckRegDword(TweakHive(op), GetStr(op, "key"), GetStr(op, "name"), ToRegistryDword(op["value"]));
-                else if (type == "reg_sz")
-                {
-                    string name = GetStr(op, "name");
-                    matches = string.IsNullOrEmpty(name) ? CheckRegKeyExists(TweakHive(op), GetStr(op, "key")) : CheckRegString(TweakHive(op), GetStr(op, "key"), name, GetStr(op, "value"));
-                }
-                else if (type == "reg_delete")
-                {
-                    using (var k = TweakHive(op).OpenSubKey(GetStr(op, "key"))) matches = k == null || k.GetValue(GetStr(op, "name")) == null;
-                }
+                if (type == "reg_dword" || type == "reg_sz" || type == "reg_value" || type == "reg_delete") matches = OperationHolds(op);
                 else if (type == "powercfg")
                 {
                     string[] parts = GetStr(op, "args").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                    Func<string> schemeText = activeScheme ?? (() => RunSystemToolDirect("powercfg.exe", "/getactivescheme"));
+                    Func<string> schemeText = activeScheme ?? (() => ReadPowercfg("/getactivescheme"));
                     if (parts.Length == 2 && parts[0].Equals("/setactive", StringComparison.OrdinalIgnoreCase) && !parts[1].Equals("scheme_current", StringComparison.OrdinalIgnoreCase))
                         matches = schemeText().IndexOf(parts[1], StringComparison.OrdinalIgnoreCase) >= 0;
                     else if (parts.Length == 5 && (parts[0].Equals("/setacvalueindex", StringComparison.OrdinalIgnoreCase) || parts[0].Equals("/setdcvalueindex", StringComparison.OrdinalIgnoreCase)))
@@ -3712,31 +4621,79 @@ $inventory = @(
                 }
                 catch (Exception) { matches = false; } // unreadable or invalid means "not verified as active"
                 if (matches == null) continue;
+                if (same) { sameAsWindows.Add(matches.Value); continue; }
                 checkedOps++;
                 if (!matches.Value) return false;
             }
+            if (checkedOps == 0 && !GetBool(t, "retired") && sameAsWindows.Count > 0) return sameAsWindows.All(m => m);
             return checkedOps > 0;
         }
 
-        // Returns the WMI result (0 ok, 5/6 already stopped, 10 already running; uint.MaxValue when unreachable).
-        private uint ControlServiceViaWmi(string serviceName, string method)
+        // sc config updates the SCM and the persisted Start value together, even if only the registry already matched.
+        internal static string ServiceStartCommand(Dictionary<string, object> op, object data, RegistryValueKind kind)
         {
-            uint result = uint.MaxValue;
+            if (DictStr(op, "hive") != "HKLM" || !DictStr(op, "name").Equals("Start", StringComparison.OrdinalIgnoreCase)) return null;
+            Match service = Regex.Match(DictStr(op, "key"), @"^SYSTEM\\CurrentControlSet\\Services\\([A-Za-z0-9_.-]+)\z", RegexOptions.IgnoreCase);
+            if (!service.Success) return null;
+            if (kind != RegistryValueKind.DWord || (int)data < 2 || (int)data > 4) throw new InvalidDataException("Modo de inicio no permitido.");
+            return "config " + service.Groups[1].Value + " start= " + ((int)data == 2 ? "auto" : (int)data == 3 ? "demand" : "disabled");
+        }
+
+        // Best effort: a service that will not stop now still stays off after a restart through its Start value.
+        // ServiceController.Stop() also stops running dependents, so it is skipped when a dependent this tweak does
+        // not stop itself is still running.
+        private void StopServiceBestEffort(string serviceName)
+        {
             try
             {
-                using (var searcher = new ManagementObjectSearcher("SELECT Name FROM Win32_Service WHERE Name='" + serviceName.Replace("'", "") + "'"))
+                using (var sc = new System.ServiceProcess.ServiceController(serviceName))
                 {
-                    foreach (ManagementObject svc in searcher.Get())
-                    {
-                        uint code = result = Convert.ToUInt32(svc.InvokeMethod(method, null));
-                        // 5/6: already stopped, 10: already running; anything else is a real failure worth showing.
-                        if (code != 0 && code != 5 && code != 6 && code != 10)
-                            AppendLog("Servicio " + serviceName + ": " + (method == "StartService" ? "no se pudo iniciar" : "no se pudo detener") + " (código WMI " + code + "); el cambio de inicio se aplicará al reiniciar.", "warn", "Optimización");
-                    }
+                    if (!CanStopService(sc.Status)) return;
+                    var managed = new HashSet<string>(_tweaks.Where(t => ConvertToDictList(t.ContainsKey("applyOps") ? t["applyOps"] : null).Any(o => GetStr(o, "type") == "service_stop" && GetStr(o, "name").Equals(serviceName, StringComparison.OrdinalIgnoreCase)))
+                        .SelectMany(t => ConvertToDictList(t["applyOps"])).Where(o => GetStr(o, "type") == "service_stop").Select(o => GetStr(o, "name")), StringComparer.OrdinalIgnoreCase);
+                    var dependents = sc.DependentServices;
+                    List<string> blocking;
+                    try { blocking = ActiveUnmanagedDependents(dependents.Select(d => new KeyValuePair<string, System.ServiceProcess.ServiceControllerStatus>(d.ServiceName, d.Status)), managed); }
+                    finally { foreach (var dependent in dependents) dependent.Dispose(); }
+                    if (blocking.Count > 0) { AppendLog("Servicio " + serviceName + ": no se detuvo ahora porque " + string.Join(", ", blocking) + " depende de él y sigue activo; el cambio de inicio se aplicará al reiniciar.", "warn", "Optimización"); return; }
+                    sc.Stop();
                 }
             }
-            catch (Exception ex) { AppendLog("Servicio " + serviceName + ": " + ex.Message, "warn", "Optimización"); }
-            return result;
+            catch (Exception ex) { AppendLog("Servicio " + serviceName + ": no se pudo detener (" + ex.Message + "); el cambio de inicio se aplicará al reiniciar.", "warn", "Optimización"); }
+        }
+
+        internal static List<string> ActiveUnmanagedDependents(IEnumerable<KeyValuePair<string, System.ServiceProcess.ServiceControllerStatus>> dependents, ICollection<string> managed)
+        {
+            return dependents.Where(d => d.Value != System.ServiceProcess.ServiceControllerStatus.Stopped && !managed.Contains(d.Key)).Select(d => d.Key).ToList();
+        }
+
+        // Restoring must really start it: waits up to 30 s in total and throws otherwise, so the journal entry stays for a retry.
+        private static void StartServiceAndWait(string serviceName)
+        {
+            using (var sc = new System.ServiceProcess.ServiceController(serviceName))
+                StartServiceWithin(serviceName, () => { sc.Refresh(); return sc.Status; },
+                    () => { if (sc.Status == System.ServiceProcess.ServiceControllerStatus.Paused) sc.Continue(); else sc.Start(); },
+                    sc.WaitForStatus, TimeSpan.FromSeconds(30));
+        }
+
+        // A StopPending service is first waited to Stopped (Start() would fail on it); a StartPending one only waited
+        // to Running. Both waits share one deadline. Access denied surfaces as InvalidOperationException from SCM.
+        internal static void StartServiceWithin(string serviceName, Func<System.ServiceProcess.ServiceControllerStatus> status, Action start,
+            Action<System.ServiceProcess.ServiceControllerStatus, TimeSpan> waitFor, TimeSpan budget)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Func<TimeSpan> left = () => budget > clock.Elapsed ? budget - clock.Elapsed : TimeSpan.Zero;
+            try
+            {
+                var now = status();
+                if (now == System.ServiceProcess.ServiceControllerStatus.Running) return;
+                if (now == System.ServiceProcess.ServiceControllerStatus.StopPending) { waitFor(System.ServiceProcess.ServiceControllerStatus.Stopped, left()); now = status(); }
+                if (now == System.ServiceProcess.ServiceControllerStatus.PausePending) { waitFor(System.ServiceProcess.ServiceControllerStatus.Paused, left()); now = status(); }
+                if (now == System.ServiceProcess.ServiceControllerStatus.Stopped || now == System.ServiceProcess.ServiceControllerStatus.Paused) start();
+                waitFor(System.ServiceProcess.ServiceControllerStatus.Running, left());
+            }
+            catch (System.ServiceProcess.TimeoutException) { throw new InvalidOperationException("el servicio " + serviceName + " no terminó de iniciarse en " + (int)budget.TotalSeconds + " s"); }
+            catch (Exception ex) { if (!IsServiceMissing(ex)) throw; }
         }
 
         private string RunSystemToolDirect(string exeName, string arguments)
@@ -3753,10 +4710,41 @@ $inventory = @(
         }
 
         // Bare tool names resolve to System32 only: otherwise Windows looks next to Blackwall.exe first and a planted
-        // powercfg.exe in Downloads would run as administrator. A timed-out tool is killed, never left running.
+        // powercfg.exe in Downloads would run as administrator. A timed-out or cancelled tool is killed, never left running.
         private string RunSystemToolDirect(string exeName, string arguments, out int exitCode, int timeoutMs = 180000)
         {
+            return RunSystemToolDirect(exeName, arguments, out exitCode, timeoutMs, System.Threading.CancellationToken.None);
+        }
+
+        private void KillProcessTreeSafe(Process process)
+        {
+            if (process == null) return;
+            try
+            {
+                if (process.HasExited) return;
+                int pid = process.Id;
+                try
+                {
+                    using (var killer = Process.Start(new ProcessStartInfo(SystemToolPath("taskkill.exe"), "/PID " + pid + " /T /F") { UseShellExecute = false, CreateNoWindow = true }))
+                    {
+                        if (killer != null) killer.WaitForExit(5000);
+                    }
+                }
+                catch { }
+                try { if (!process.HasExited) process.Kill(); } catch { }
+            }
+            catch { }
+        }
+
+        private string RunSystemToolDirect(string exeName, string arguments, out int exitCode, int timeoutMs, System.Threading.CancellationToken cancel)
+        {
+            return RunSystemToolDirect(exeName, arguments, out exitCode, timeoutMs, cancel, true);
+        }
+
+        private string RunSystemToolDirect(string exeName, string arguments, out int exitCode, int timeoutMs, System.Threading.CancellationToken cancel, bool allowCancelKill)
+        {
             exitCode = -1;
+            cancel.ThrowIfCancellationRequested();
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
@@ -3768,21 +4756,49 @@ $inventory = @(
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
+                if (Path.GetFileName(exeName).Equals("vswhere.exe", StringComparison.OrdinalIgnoreCase))
+                    psi.StandardOutputEncoding = Encoding.UTF8;
                 using (Process p = Process.Start(psi))
                 {
                     Task<string> outTask = p.StandardOutput.ReadToEndAsync();
                     Task<string> errTask = p.StandardError.ReadToEndAsync();
-                    if (!p.WaitForExit(timeoutMs))
+                    Stopwatch watch = Stopwatch.StartNew();
+                    while (!p.WaitForExit(150))
                     {
-                        try { RunSystemToolDirect("taskkill.exe", "/PID " + p.Id + " /T /F"); } catch (InvalidOperationException) { }
-                        return "Tiempo de espera agotado; se detuvo " + Path.GetFileName(exeName);
+                        if (allowCancelKill && cancel.IsCancellationRequested)
+                        {
+                            KillProcessTreeSafe(p);
+                            cancel.ThrowIfCancellationRequested();
+                        }
+                        if (watch.ElapsedMilliseconds >= timeoutMs)
+                        {
+                            if (!allowCancelKill) throw InstallerTimeout(p, timeoutMs);
+                            KillProcessTreeSafe(p);
+                            return "Tiempo de espera agotado. Se detuvo " + Path.GetFileName(exeName);
+                        }
                     }
-                    string sOut = outTask.Result;
-                    string sErr = errTask.Result;
+                    string sOut = "";
+                    string sErr = "";
+                    try
+                    {
+                        Task.WhenAll(outTask, errTask).Wait(3000);
+                        if (outTask.Status == TaskStatus.RanToCompletion) sOut = outTask.Result ?? "";
+                        if (errTask.Status == TaskStatus.RanToCompletion) sErr = errTask.Result ?? "";
+                    }
+                    catch { }
                     exitCode = p.ExitCode;
-                    return string.IsNullOrWhiteSpace(sOut) ? sErr.Trim() : sOut.Trim();
+                    sOut = sOut.Trim();
+                    sErr = sErr.Trim();
+                    if (string.IsNullOrEmpty(sOut)) return sErr;
+                    if (string.IsNullOrEmpty(sErr)) return sOut;
+                    return sOut + Environment.NewLine + sErr;
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (TimeoutException) { throw; }
             catch (Exception ex)
             {
                 return ex.Message;
@@ -3829,9 +4845,152 @@ $inventory = @(
                 && string.Equals(signer, Convert.ToString(expected), StringComparison.Ordinal);
         }
 
+        internal static bool ShouldUseWinget(bool installed, int workloads)
+        {
+            return !installed || workloads == 0;
+        }
+
+        internal static bool WingetInstallSucceeded(int code, int workloads)
+        {
+            return IsWingetSuccessCode(code) && (workloads == 0 || code != -1978335189);
+        }
+
         internal static bool IsWingetSuccessCode(int code)
         {
-            return code == 0 || code == -1978335189;
+            return code == 0 || code == -1978335189 || IsRebootRequiredExitCode(code);
+        }
+
+        internal static bool IsRebootRequiredExitCode(int code)
+        {
+            return code == 3010 || code == 1641
+                || code == unchecked((int)0x8A150109) || code == unchecked((int)0x8A15010B);
+        }
+
+        internal static int GetInstallTimeoutMs(Dictionary<string, object> app, bool forWinget)
+        {
+            if (app != null && app.ContainsKey("installTimeoutMin"))
+            {
+                int mins;
+                if (int.TryParse(Convert.ToString(app["installTimeoutMin"]), out mins) && mins >= 1 && mins <= 60)
+                    return mins * 60 * 1000;
+            }
+            return forWinget ? 300000 : 600000;
+        }
+
+        private static readonly Regex ValidVsWorkloadId = new Regex(@"^Microsoft\.VisualStudio\.Workload\.[A-Za-z0-9_]+$", RegexOptions.CultureInvariant);
+
+        internal static List<string> FilterAllowedWorkloads(Dictionary<string, object> app, IEnumerable<string> selected)
+        {
+            var result = new List<string>();
+            if (app == null || selected == null || !app.ContainsKey("workloads")) return result;
+            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var wlRaw = app["workloads"] as IEnumerable;
+            if (wlRaw != null)
+            {
+                foreach (object obj in wlRaw)
+                {
+                    var d = obj as Dictionary<string, object>;
+                    string wid = DictStr(d, "id");
+                    if (!string.IsNullOrEmpty(wid)) allowed.Add(wid);
+                }
+            }
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in selected)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string id = raw.Trim();
+                if (ValidVsWorkloadId.IsMatch(id) && allowed.Contains(id) && seen.Add(id))
+                    result.Add(id);
+            }
+            return result;
+        }
+
+        internal static string BuildDirectInstallerArgs(Dictionary<string, object> app, IEnumerable<string> selectedWorkloads)
+        {
+            string baseArgs = DictStr(app, "silentArgs");
+            var allowed = FilterAllowedWorkloads(app, selectedWorkloads);
+            if (allowed.Count == 0) return baseArgs;
+            var sb = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(baseArgs)) sb.Append(baseArgs.Trim());
+            sb.Append(" --includeRecommended");
+            foreach (string wl in allowed)
+                sb.Append(" --add ").Append(wl);
+            return sb.ToString().Trim();
+        }
+
+        private string RunVsWhere(string arguments)
+        {
+            string tool = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                @"Microsoft Visual Studio\Installer\vswhere.exe");
+            if (!File.Exists(tool)) throw new FileNotFoundException("No se encontró vswhere.exe para comprobar Visual Studio.");
+            int code;
+            string output = RunSystemToolDirect(tool, arguments, out code, 30000);
+            if (code != 0) throw new InvalidOperationException("No se pudo consultar Visual Studio con vswhere (" + code + ").");
+            return output;
+        }
+
+        internal static Dictionary<string, object> FindVsInstance(Dictionary<string, object> app, Func<string, string> vswhere,
+            Dictionary<string, object> expected, IEnumerable<string> workloads)
+        {
+            var id = Regex.Match(DictStr(app, "id"), @"^vs_(2022|2026)_(community|professional|enterprise)\z");
+            if (!id.Success) throw new InvalidDataException("Edición de Visual Studio desconocida.");
+            int major = id.Groups[1].Value == "2022" ? 17 : 18;
+            string edition = id.Groups[2].Value;
+            string product = "Microsoft.VisualStudio.Product." + char.ToUpperInvariant(edition[0]) + edition.Substring(1);
+            string query = "-products " + product + " -version \"[" + major + ".0," + (major + 1) + ".0)\" -format json -utf8";
+            if (expected != null)
+            {
+                var required = FilterAllowedWorkloads(app, workloads);
+                if (required.Count == 0) throw new InvalidDataException("Faltan las cargas de trabajo solicitadas.");
+                query += " -requires " + string.Join(" ", required);
+            }
+            var found = new JavaScriptSerializer().Deserialize<List<Dictionary<string, object>>>(vswhere(query));
+            var matches = new List<Dictionary<string, object>>();
+            foreach (var instance in found ?? new List<Dictionary<string, object>>())
+            {
+                Version version;
+                string path = DictStr(instance, "installationPath"), channel = DictStr(instance, "channelId");
+                if (!string.Equals(DictStr(instance, "productId"), product, StringComparison.OrdinalIgnoreCase)
+                    || !Version.TryParse(DictStr(instance, "installationVersion"), out version) || version.Major != major
+                    || string.IsNullOrWhiteSpace(DictStr(instance, "instanceId")) || !Regex.IsMatch(channel, @"^[A-Za-z0-9_.-]+\z")
+                    || !Regex.IsMatch(path, @"^[A-Za-z]:\\[^""\r\n]+\z") || path.EndsWith("\\")) continue;
+                if (expected != null && new[] { "instanceId", "installationPath", "channelId" }.Any(key =>
+                    !string.Equals(DictStr(instance, key), DictStr(expected, key), StringComparison.OrdinalIgnoreCase))) continue;
+                matches.Add(instance);
+            }
+            if (matches.Count != 1) throw new InvalidOperationException(expected == null
+                ? "No se pudo identificar una única instalación de Visual Studio para esta edición y versión."
+                : "Visual Studio no confirmó las cargas solicitadas en la instalación seleccionada.");
+            return matches[0];
+        }
+
+        internal static string BuildVsModifyArgs(Dictionary<string, object> app, Dictionary<string, object> instance, IEnumerable<string> workloads)
+        {
+            return "modify --installPath \"" + DictStr(instance, "installationPath") + "\" --channelId \""
+                + DictStr(instance, "channelId") + "\" " + BuildDirectInstallerArgs(app, workloads);
+        }
+
+        private static string BuildWingetActionArgs(string verb, Dictionary<string, object> app, IEnumerable<string> selectedWorkloads)
+        {
+            string wgId = DictStr(app, "wingetId");
+            string args = verb + " --id \"" + wgId + "\" --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity";
+            var allowed = FilterAllowedWorkloads(app, selectedWorkloads);
+            if (allowed.Count > 0)
+            {
+                string overrideArgs = BuildDirectInstallerArgs(app, allowed).Replace("\"", "\\\"");
+                args += " --override \"" + overrideArgs + "\"";
+            }
+            return args;
+        }
+
+        internal static string BuildWingetInstallArgs(Dictionary<string, object> app, IEnumerable<string> selectedWorkloads)
+        {
+            return BuildWingetActionArgs("install", app, selectedWorkloads);
+        }
+
+        internal static string BuildWingetUpgradeArgs(Dictionary<string, object> app, IEnumerable<string> selectedWorkloads)
+        {
+            return BuildWingetActionArgs("upgrade", app, selectedWorkloads);
         }
 
         internal static string FormatSmbiosMemoryType(int typeCode)
@@ -3852,9 +5011,22 @@ $inventory = @(
             }
         }
 
+        internal static string ProcessorArchitectureName(int architecture)
+        {
+            switch (architecture)
+            {
+                case 0: return "x86";
+                case 5: return "ARM";
+                case 6: return "IA64";
+                case 9: return "x64 (AMD64 / Intel 64)";
+                case 12: return "ARM64";
+                default: return "Sin especificar";
+            }
+        }
+
         internal static bool IsSolderedFormFactor(int formFactor)
         {
-            return formFactor == 13;
+            return formFactor == 13 || formFactor == 14 || formFactor == 21 || formFactor == 22;
         }
 
         internal static string FormatChannelMode(int stickCount, bool soldered)
@@ -3867,20 +5039,261 @@ $inventory = @(
             return "Sin datos";
         }
 
-        private Task<bool> InstallSingleAppAsync(Dictionary<string, object> app)
+        internal const int MsiBusyExitCode = 1618;
+        internal const int MsiFatalExitCode = 1603;
+        internal const int MsiBusyMaxRetries = 3;
+        internal const int MsiBusyRetryDelayMs = 4000;
+
+        internal static string BuildMsiArguments(string targetFile, string silentArgs, string logFile)
         {
-            return InstallSingleAppCoreAsync(app, true);
+            string args = "/i \"" + targetFile + "\"";
+            if (!string.IsNullOrWhiteSpace(silentArgs)) args += " " + silentArgs.Trim();
+            if (!string.IsNullOrWhiteSpace(logFile)) args += " /l*v \"" + logFile + "\"";
+            return args;
         }
 
-        private async Task<bool> InstallSingleAppCoreAsync(Dictionary<string, object> app, bool refreshAfter)
+        internal static int RunMsiWithRetry(Func<int, int> runAttempt, System.Threading.CancellationToken cancel, int maxRetries = MsiBusyMaxRetries, int delayMs = MsiBusyRetryDelayMs, Action<int, int> onRetry = null)
         {
+            cancel.ThrowIfCancellationRequested();
+            int attempt = 0;
+            int code = runAttempt(attempt);
+            while (code == MsiBusyExitCode && attempt < maxRetries)
+            {
+                cancel.ThrowIfCancellationRequested();
+                attempt++;
+                if (onRetry != null) onRetry(attempt, maxRetries);
+                if (delayMs > 0 && cancel.WaitHandle.WaitOne(delayMs))
+                    cancel.ThrowIfCancellationRequested();
+                code = runAttempt(attempt);
+            }
+            return code;
+        }
+
+        internal static List<string> ParseWingetUpgradeFailures(string output)
+        {
+            var failures = new List<string>();
+            if (string.IsNullOrWhiteSpace(output)) return failures;
+            string currentApp = null;
+            string currentKey = null;
+            var packageOrder = new List<string>();
+            var packageLabels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var packageErrors = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            var globalErrors = new List<string>();
+            var seenGlobal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string[] lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line.Length == 0) continue;
+                var foundMatch = Regex.Match(line, @"^(?:\(\d+/\d+\)\s+)?(?:Found|Se encontró)\s+(.+?)(?:\s+\[([^\]]+)\])?(?:\s+(?:Version|Versión)\s+\S+)?$", RegexOptions.IgnoreCase);
+                if (foundMatch.Success)
+                {
+                    string appName = foundMatch.Groups[1].Value.Trim();
+                    string appId = foundMatch.Groups[2].Success ? foundMatch.Groups[2].Value.Trim() : "";
+                    currentApp = string.IsNullOrEmpty(appId) ? appName : appName + " [" + appId + "]";
+                    currentKey = string.IsNullOrEmpty(appId) ? appName : appId;
+                    continue;
+                }
+                string lower = line.ToLowerInvariant();
+                if (lower.Contains("successfully installed") || lower.Contains("instalado correctamente")
+                    || lower.Contains("no applicable upgrade found") || lower.Contains("no available upgrade found")
+                    || lower.Contains("no se encontró ninguna actualización") || lower.Contains("no se encontraron actualizaciones")
+                    || Regex.IsMatch(lower, @"\b0x8a15(?:002b|0109|010b)\b")
+                    || Regex.IsMatch(lower, @"(?:exit code|código(?: de salida)?)\s*:?\s*(?:3010|1641)\b"))
+                {
+                    currentApp = null;
+                    currentKey = null;
+                    continue;
+                }
+
+                bool isGlobalError = lower.Contains("failed when searching source")
+                    || lower.Contains("failed in attempting to update the source")
+                    || lower.Contains("an unexpected error occurred while executing")
+                    || lower.Contains("error al buscar en el origen")
+                    || lower.Contains("error al actualizar el origen")
+                    || lower.Contains("no internet connection")
+                    || lower.Contains("sin conexión a internet");
+
+                bool hasWingetHresult = Regex.IsMatch(lower, @"\b0x8a15[0-9a-f]{4}\b") && !lower.Contains("0x8a15002b");
+                bool isPackageFailure = lower.Contains("installer failed with exit code")
+                    || lower.Contains("installer failed")
+                    || lower.Contains("error del instalador")
+                    || lower.Contains("el instalador falló con el código")
+                    || lower.Contains("installer hash does not match")
+                    || lower.Contains("hash mismatch")
+                    || lower.Contains("no coincide el hash")
+                    || lower.Contains("el hash del instalador no coincide")
+                    || lower.Contains("download failed")
+                    || lower.Contains("failed to download")
+                    || lower.Contains("error downloading")
+                    || lower.Contains("error al descargar")
+                    || lower.Contains("falló la descarga")
+                    || lower.Contains("cannot be upgraded")
+                    || lower.Contains("no se puede actualizar")
+                    || lower.Contains("package cannot be upgraded")
+                    || lower.Contains("access is denied")
+                    || lower.Contains("acceso denegado")
+                    || hasWingetHresult;
+
+                if (!isGlobalError && !isPackageFailure) continue;
+
+                if (isGlobalError || currentKey == null)
+                {
+                    if (seenGlobal.Add(line)) globalErrors.Add(line);
+                    continue;
+                }
+
+                List<string> reasons;
+                if (!packageErrors.TryGetValue(currentKey, out reasons))
+                {
+                    reasons = new List<string>();
+                    packageErrors[currentKey] = reasons;
+                    packageLabels[currentKey] = currentApp;
+                    packageOrder.Add(currentKey);
+                }
+                if (!reasons.Any(r => string.Equals(r, line, StringComparison.OrdinalIgnoreCase)))
+                    reasons.Add(line);
+            }
+
+            foreach (string key in packageOrder)
+                failures.Add(packageLabels[key] + ": " + string.Join(" · ", packageErrors[key]));
+            foreach (string err in globalErrors)
+                failures.Add("Error global de WinGet: " + err);
+            return failures;
+        }
+
+        private void CancelSoftwareOperation()
+        {
+            var cts = _softwareCancel;
+            if (cts == null) return;
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            RunOnUi(() =>
+            {
+                if (_cancelSoftwareButton != null) _cancelSoftwareButton.IsEnabled = false;
+                SetStatus(_softwareInstallerRunning ? "Instalador en curso… se detendrá al terminar esta app" : "Cancelando operación de software…", "Software");
+            });
+        }
+
+        private TimeoutException InstallerTimeout(Process process, int timeoutMs)
+        {
+            // Keep a separate handle while the caller unwinds and disposes its Process.
+            try { _timedOutInstaller = Process.GetProcessById(process.Id); }
+            catch (ArgumentException) { }
+            return new TimeoutException("El instalador superó el tiempo de espera de " + timeoutMs / 60000 + " min. No se iniciará otra instalación mientras siga en ejecución.");
+        }
+
+        private bool InstallerStillRunning()
+        {
+            var installer = _timedOutInstaller;
+            if (installer == null) return false;
+            if (installer.HasExited) { installer.Dispose(); _timedOutInstaller = null; return false; }
+            SetStatus("El instalador anterior sigue en ejecución", "Espera a que termine");
+            return true;
+        }
+
+        private void CleanupSoftwareOnWindowClose()
+        {
+            CancelSoftwareOperation();
+            var installer = _timedOutInstaller;
+            if (installer != null) installer.Dispose();
+            Task dl = _activeSoftwareDownloadTask;
+            if (dl != null && !dl.IsCompleted)
+            {
+                try { dl.Wait(1500); } catch { }
+            }
+            string dlFile = _activeSoftwareDownloadFile;
+            if (!string.IsNullOrEmpty(dlFile))
+            {
+                try { if (File.Exists(dlFile)) File.Delete(dlFile); } catch { }
+            }
+        }
+
+        private void SetSoftwareInstallerRunning(bool running)
+        {
+            _softwareInstallerRunning = running;
+            UpdateSoftwareCancelButton(_softwareCancel != null);
+        }
+
+        private void UpdateSoftwareCancelButton(bool active)
+        {
+            RunOnUi(() =>
+            {
+                foreach (var btn in _appInstallButtons)
+                {
+                    if (btn != null) btn.IsEnabled = !active;
+                }
+                UpdateSoftwareBatchBar();
+                if (_cancelSoftwareButton == null) return;
+                _cancelSoftwareButton.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+                if (active && _softwareInstallerRunning)
+                {
+                    _cancelSoftwareButton.IsEnabled = false;
+                    _cancelSoftwareButton.Content = "Instalador en curso…";
+                    _cancelSoftwareButton.ToolTip = "No se puede cancelar mientras se ejecuta el instalador";
+                }
+                else
+                {
+                    _cancelSoftwareButton.Content = "Cancelar";
+                    _cancelSoftwareButton.ToolTip = "Cancelar la descarga o instalación de software en curso";
+                    _cancelSoftwareButton.IsEnabled = active && _softwareCancel != null && !_softwareCancel.IsCancellationRequested;
+                }
+            });
+        }
+
+        private async Task<bool> InstallSingleAppAsync(Dictionary<string, object> app)
+        {
+            if (InstallerStillRunning()) return false;
+            if (_softwareCancel != null)
+            {
+                SetStatus("Ya hay una operación de software en curso.", "Software");
+                return false;
+            }
+            using (var cts = new System.Threading.CancellationTokenSource())
+            {
+                _softwareCancel = cts;
+                _softwareInstallerRunning = false;
+                UpdateSoftwareCancelButton(true);
+                try
+                {
+                    return await InstallSingleAppCoreAsync(app, true, cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    SetStatus("▲ Instalación cancelada por el usuario", "Cancelado");
+                    return false;
+                }
+                finally
+                {
+                    if (Object.ReferenceEquals(_softwareCancel, cts))
+                    {
+                        _softwareCancel = null;
+                        _softwareInstallerRunning = false;
+                        UpdateSoftwareCancelButton(false);
+                    }
+                }
+            }
+        }
+
+        private async Task<bool> InstallSingleAppCoreAsync(Dictionary<string, object> app, bool refreshAfter, System.Threading.CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
             string id = GetStr(app, "id");
             string name = GetStr(app, "name");
             string wgId = GetStr(app, "wingetId");
             string fbUrl = GetStr(app, "fallbackUrl");
             string ext = GetStr(app, "installerExt");
             if (string.IsNullOrEmpty(ext)) ext = fbUrl.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ? ".msi" : ".exe";
-            string silentArgs = GetStr(app, "silentArgs");
+            HashSet<string> chosenWorkloadsSet;
+            var chosenWorkloads = _selectedWorkloads.TryGetValue(id, out chosenWorkloadsSet) && chosenWorkloadsSet != null
+                ? FilterAllowedWorkloads(app, chosenWorkloadsSet)
+                : new List<string>();
+            string effectiveSilentArgs = BuildDirectInstallerArgs(app, chosenWorkloads);
+            string wingetInstallArgs = BuildWingetInstallArgs(app, chosenWorkloads);
+            string wingetUpgradeArgs = BuildWingetUpgradeArgs(app, chosenWorkloads);
+            bool alreadyInstalled = _installedApps.ContainsKey(id) && GetBool(_installedApps[id], "installed");
+            int wingetTimeoutMs = GetInstallTimeoutMs(app, true);
+            int directTimeoutMs = GetInstallTimeoutMs(app, false);
 
             bool installedOk = false;
             if (_sessionAccount != null && GetBool(app, "perUser"))
@@ -3889,149 +5302,337 @@ $inventory = @(
                 SetStatus("▲ " + name + " no se instaló: se instalaría en otra cuenta", "Consulta Actividad");
                 return false;
             }
-            var activity = BeginOperation("Instalar · " + name, "Instalación", 3);
+            var activity = BeginOperation((alreadyInstalled ? "Actualizar · " : "Instalar · ") + name, "Instalación", 3);
 
-            // Paso 1: Intentar con WinGet directo si no está forzado el modo HTTPS directo
-            if (!_preferDirectHttpsDownload)
+            try
             {
-                string wingetPath = ResolveWingetExecutablePath();
-                if (!string.IsNullOrEmpty(wingetPath))
+                Dictionary<string, object> vsInstance = null;
+                if (!ShouldUseWinget(alreadyInstalled, chosenWorkloads.Count))
                 {
-                    SetStatus("Instalando " + name + " mediante WinGet nativo...", wgId);
-                    StepOperation(activity, "WinGet · instalando " + wgId);
-
-                    int exitCode = await Task.Run(() =>
-                    {
-                        int code;
-                        string sOut = RunSystemToolDirect(wingetPath, "install --id \"" + wgId + "\" --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity", out code, 300000);
-                        if (!string.IsNullOrWhiteSpace(sOut)) AppendLog(LastMeaningfulLines(sOut, 3), "WINGET");
-                        return code;
-                    });
-
-                    // ExitCode 0 = instalado; -1978335189 (0x8A15002B) = ya instalado en última versión
-                    if (IsWingetSuccessCode(exitCode))
-                    {
-                        installedOk = true;
-                        StepOperation(activity, "WinGet terminó correctamente", true, false);
-                    }
-                    else
-                    {
-                        AppendLog("WinGet devolvió el código " + exitCode + (string.IsNullOrEmpty(fbUrl) ? "." : "; se usa la descarga directa del fabricante."), "FALLBACK");
-                    }
+                    vsInstance = await Task.Run(() => FindVsInstance(app, RunVsWhere, null, null), cancel);
+                    effectiveSilentArgs = BuildVsModifyArgs(app, vsInstance, chosenWorkloads);
                 }
                 else
                 {
-                    AppendLog("WinGet no está disponible" + (string.IsNullOrEmpty(fbUrl) ? "." : "; se usa la descarga directa del fabricante."), "FALLBACK");
-                }
-            }
-
-            // Paso 2: Motor de Descarga Directa HTTPS Nativa C# (.NET WebClient sin PowerShell ni bloqueos de Antivirus)
-            if (!installedOk && !string.IsNullOrEmpty(fbUrl))
-            {
-                try
-                {
-                    string pkgFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Blackwall\Packages");
-                    if (!Directory.Exists(pkgFolder)) Directory.CreateDirectory(pkgFolder);
-                    string targetFile = Path.Combine(pkgFolder, "Setup_" + id + ext);
-                    if (File.Exists(targetFile)) File.Delete(targetFile);
-
-                    SetStatus("Descargando instalador oficial de " + name + " (HTTPS directo)...", "0%");
-                    StepOperation(activity, "Descargando desde " + new Uri(fbUrl).Host);
-
-                    // The same transport as updates: HTTPS only (also after redirects), a size cap and a time limit.
-                    int lastPercent = -1;
-                    await OtaDownload.Fetch(fbUrl, targetFile, InstallerMaxBytes, 0, (bytes, total) =>
+                    cancel.ThrowIfCancellationRequested();
+                    string wingetPath = ResolveWingetExecutablePath();
+                    if (!string.IsNullOrEmpty(wingetPath))
                     {
-                        int percent = total > 0 ? (int)(bytes * 100 / total) : -1;
-                        if (percent == lastPercent) return;
-                        lastPercent = percent;
-                        string mb = Math.Round(bytes / (1024.0 * 1024.0), 1) + " MB";
-                        SetStatus("Descargando " + name + (percent >= 0 ? ": " + percent + " %" : "") + " (" + mb + ")", percent >= 0 ? percent + "%" : mb);
-                        StepOperation(activity, "Descargando " + (percent >= 0 ? percent + " % " : "") + "(" + mb + ")", false, false);
-                    }, System.Threading.CancellationToken.None, 15 * 60 * 1000);
-
-                    int installerCode;
-                    // Held open (others may read, nobody may change or replace it) from the signature check until the
-                    // installer has finished: what runs as administrator is exactly the file that was checked.
-                    using (var held = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    {
-                        // A download is only run as administrator when Windows trusts its publisher signature.
-                        StepOperation(activity, "Comprobando la firma digital del instalador");
-                        if (!await Task.Run(() => Authenticode.IsTrusted(targetFile)))
-                            throw new InvalidDataException("el instalador descargado no tiene una firma digital válida y no se ejecutó");
-                        // Any valid signature is not enough: it must be the publisher the catalog names for this app.
-                        string signer = await Task.Run(() => Authenticode.SignerName(targetFile));
-                        if (!SignerMatches(app, signer))
-                            throw new InvalidDataException("el instalador está firmado por «" + (signer ?? "nadie") + "», no por «" + GetStr(app, "signer") + "»; no se ejecutó");
-
-                        SetStatus("Ejecutando el instalador de " + name + " en modo silencioso", silentArgs);
-                        StepOperation(activity, "Ejecutando el instalador oficial en modo silencioso");
-
-                        installerCode = await Task.Run(() =>
+                        Func<string, string, int> runWinget = (actionLabel, cmdArgs) =>
                         {
-                            bool msi = ext.Equals(".msi", StringComparison.OrdinalIgnoreCase);
-                            // ShellExecute so an installer that needs elevation can still ask for it.
-                            using (Process p = Process.Start(new ProcessStartInfo(msi ? SystemToolPath("msiexec.exe") : targetFile, msi ? "/i \"" + targetFile + "\" " + silentArgs : silentArgs) { UseShellExecute = true }))
+                            SetStatus(actionLabel + " " + name + " mediante WinGet nativo...", wgId);
+                            StepOperation(activity, "WinGet · " + wgId);
+                            SetSoftwareInstallerRunning(true);
+                            try
                             {
-                                if (!p.WaitForExit(600000)) { try { p.Kill(); } catch (InvalidOperationException) { } throw new TimeoutException("el instalador no terminó en 10 minutos y se detuvo"); }
-                                return p.ExitCode;
+                                int code;
+                                string sOut = RunSystemToolDirect(wingetPath, cmdArgs, out code, wingetTimeoutMs, cancel, false);
+                                if (!string.IsNullOrWhiteSpace(sOut)) AppendLog(LastMeaningfulLines(sOut, 3), "WINGET");
+                                return code;
                             }
-                        });
-                    }
-                    try { File.Delete(targetFile); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                    // 3010 / 1641: installed, restart required or started.
-                    if (installerCode != 0 && installerCode != 3010 && installerCode != 1641) throw new InvalidOperationException("el instalador terminó con el código " + installerCode);
-                    if (installerCode != 0) AppendLog(name + " necesita reiniciar Windows para terminar la instalación.", "warn", "Instalación");
-                    installedOk = true;
-                }
-                catch (Exception ex)
-                {
-                    AppendLog("Error en descarga/instalación de " + name + ": " + ex.Message, "error", "Instalación");
-                    SetStatus("✕ Error al instalar " + name, "Error");
-                }
-            }
+                            finally
+                            {
+                                SetSoftwareInstallerRunning(false);
+                            }
+                        };
 
-            if (!installedOk && string.IsNullOrEmpty(fbUrl))
-            {
-                AppendLog(name + " solo se instala con WinGet: su fabricante no firma el instalador, así que Blackwall no lo descarga por su cuenta.", "warn", "Instalación");
-                SetStatus("✕ No se pudo instalar " + name + " (solo disponible por WinGet)", "Consulta Actividad");
+                        int exitCode = -1;
+                        if (alreadyInstalled)
+                        {
+                            exitCode = await Task.Run(() => runWinget("Actualizando", wingetUpgradeArgs), cancel);
+                            if (!IsWingetSuccessCode(exitCode))
+                            {
+                                AppendLog("WinGet upgrade devolvió " + exitCode + "; reintentando instalación directa de última versión vía WinGet.", "info", "Instalación");
+                                exitCode = await Task.Run(() => runWinget("Instalando", wingetInstallArgs), cancel);
+                            }
+                        }
+                        else
+                        {
+                            exitCode = await Task.Run(() => runWinget("Instalando", wingetInstallArgs), cancel);
+                        }
+
+                        if (WingetInstallSucceeded(exitCode, chosenWorkloads.Count))
+                        {
+                            installedOk = true;
+                            if (IsRebootRequiredExitCode(exitCode))
+                                AppendLog(name + " necesita reiniciar Windows para terminar la instalación.", "warn", "Instalación");
+                            StepOperation(activity, "WinGet terminó correctamente", true, false);
+                        }
+                        else
+                        {
+                            AppendLog("WinGet devolvió el código " + exitCode + (string.IsNullOrEmpty(fbUrl) ? "." : "; se usa la descarga directa del fabricante."), "FALLBACK");
+                        }
+                    }
+                    else
+                    {
+                        AppendLog("WinGet no está disponible" + (string.IsNullOrEmpty(fbUrl) ? "." : "; se usa la descarga directa del fabricante."), "FALLBACK");
+                    }
+                }
+
+                // Paso 2: Motor de Descarga Directa HTTPS Nativa C# (.NET WebClient sin PowerShell ni bloqueos de Antivirus)
+                if (!installedOk && !string.IsNullOrEmpty(fbUrl))
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    string targetFile = null;
+                    string downloadFolder = null;
+                    string msiLogFile = null;
+                    bool keepMsiLog = false;
+                    try
+                    {
+                        string pkgFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Blackwall\Packages");
+                        Directory.CreateDirectory(pkgFolder);
+                        OtaInstaller.RejectReparse(pkgFolder);
+                        downloadFolder = Path.Combine(pkgFolder, Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(downloadFolder);
+                        OtaInstaller.RejectReparse(downloadFolder);
+                        targetFile = Path.Combine(downloadFolder, "Setup_" + id + ext);
+
+                        SetStatus("Descargando instalador oficial de " + name + " (HTTPS directo)...", "0%");
+                        StepOperation(activity, "Descargando desde " + new Uri(fbUrl).Host);
+
+                        // The same transport as updates: HTTPS only (also after redirects), a size cap and a time limit.
+                        int lastPercent = -1;
+                        _activeSoftwareDownloadFile = targetFile;
+                        Task downloadTask = OtaDownload.Fetch(fbUrl, targetFile, InstallerMaxBytes, 0, (bytes, total) =>
+                        {
+                            int percent = total > 0 ? (int)(bytes * 100 / total) : -1;
+                            if (percent == lastPercent) return;
+                            lastPercent = percent;
+                            string mb = Math.Round(bytes / (1024.0 * 1024.0), 1) + " MB";
+                            SetStatus("Descargando " + name + (percent >= 0 ? ": " + percent + " %" : "") + " (" + mb + ")", percent >= 0 ? percent + "%" : mb);
+                            StepOperation(activity, "Descargando " + (percent >= 0 ? percent + " % " : "") + "(" + mb + ")", false, false);
+                        }, cancel, 15 * 60 * 1000);
+                        _activeSoftwareDownloadTask = downloadTask;
+                        try
+                        {
+                            await downloadTask;
+                        }
+                        finally
+                        {
+                            _activeSoftwareDownloadTask = null;
+                            _activeSoftwareDownloadFile = null;
+                        }
+
+                        cancel.ThrowIfCancellationRequested();
+                        bool msi = ext.Equals(".msi", StringComparison.OrdinalIgnoreCase);
+                        if (msi)
+                        {
+                            string msiLogDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Blackwall\Logs");
+                            Directory.CreateDirectory(msiLogDir);
+                            msiLogFile = Path.Combine(msiLogDir, "msi-" + id + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                        }
+
+                        int installerCode;
+                        // Held open (others may read, nobody may change or replace it) from the signature check until the
+                        // installer has finished: what runs as administrator is exactly the file that was checked.
+                        OtaInstaller.RejectReparse(targetFile);
+                        using (var held = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            // A download is only run as administrator when Windows trusts its publisher signature.
+                            StepOperation(activity, "Comprobando la firma digital del instalador");
+                            if (!await Task.Run(() => Authenticode.IsTrusted(targetFile), cancel))
+                                throw new InvalidDataException("el instalador descargado no tiene una firma digital válida y no se ejecutó");
+                            // Any valid signature is not enough: it must be the publisher the catalog names for this app.
+                            string signer = await Task.Run(() => Authenticode.SignerName(targetFile), cancel);
+                            if (!SignerMatches(app, signer))
+                                throw new InvalidDataException("el instalador está firmado por «" + (signer ?? "nadie") + "», no por «" + GetStr(app, "signer") + "»; no se ejecutó");
+
+                            SetStatus("Ejecutando el instalador de " + name + " en modo silencioso", effectiveSilentArgs);
+                            StepOperation(activity, "Ejecutando el instalador oficial en modo silencioso");
+
+                            installerCode = await Task.Run(() =>
+                            {
+                                Func<int, int> runProcess = attempt =>
+                                {
+                                    cancel.ThrowIfCancellationRequested();
+                                    string procFile = msi ? SystemToolPath("msiexec.exe") : targetFile;
+                                    string procArgs = msi ? BuildMsiArguments(targetFile, effectiveSilentArgs, msiLogFile) : effectiveSilentArgs;
+                                    SetSoftwareInstallerRunning(true);
+                                    try
+                                    {
+                                        // ShellExecute so an installer that needs elevation can still ask for it.
+                                        // Never taskkill msiexec or EXE setups mid-install: MSI continues in the service and EXE setups leave half-installed state.
+                                        using (Process p = Process.Start(new ProcessStartInfo(procFile, procArgs) { UseShellExecute = true }))
+                                        {
+                                            Stopwatch watch = Stopwatch.StartNew();
+                                            while (!p.WaitForExit(200))
+                                            {
+                                                if (watch.ElapsedMilliseconds >= directTimeoutMs)
+                                                    throw InstallerTimeout(p, directTimeoutMs);
+                                            }
+                                            return p.ExitCode;
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        SetSoftwareInstallerRunning(false);
+                                    }
+                                };
+                                if (!msi) return runProcess(0);
+                                return RunMsiWithRetry(runProcess, cancel, MsiBusyMaxRetries, MsiBusyRetryDelayMs, (retry, max) =>
+                                {
+                                    AppendLog("Windows Installer está ocupado con otra instalación (código 1618). Reintentando " + name + " (" + retry + "/" + max + ")…", "warn", "Instalación");
+                                    SetStatus("Esperando a que termine otro instalador de Windows (" + retry + "/" + max + ")…", "MSI 1618");
+                                    StepOperation(activity, "MSI ocupado (1618) · reintento " + retry + "/" + max, false, false);
+                                });
+                            }, cancel);
+                        }
+
+                        // 3010 / 1641: installed, restart required or started.
+                        if (msi && installerCode == MsiFatalExitCode)
+                        {
+                            keepMsiLog = true;
+                            AppendLog("Error fatal de Windows Installer (1603) al instalar " + name + ". Log de diagnóstico MSI: " + msiLogFile, "error", "Instalación");
+                            throw new InvalidOperationException("el instalador MSI falló con código 1603 (consulta el log: " + msiLogFile + ")");
+                        }
+                        if (installerCode != 0 && installerCode != 3010 && installerCode != 1641) throw new InvalidOperationException("el instalador terminó con el código " + installerCode);
+                        if (installerCode != 0) AppendLog(name + " necesita reiniciar Windows para terminar la instalación.", "warn", "Instalación");
+                        if (vsInstance != null)
+                            await Task.Run(() => FindVsInstance(app, RunVsWhere, vsInstance, chosenWorkloads), cancel);
+                        installedOk = true;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (TimeoutException) { throw; }
+                    catch (Exception ex)
+                    {
+                        AppendLog("Error en descarga/instalación de " + name + ": " + ex.Message, "error", "Instalación");
+                        SetStatus("✕ Error al instalar " + name, "Error");
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (targetFile != null && File.Exists(targetFile)) { OtaInstaller.RejectReparse(targetFile); File.Delete(targetFile); }
+                            if (downloadFolder != null) Directory.Delete(downloadFolder);
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                        catch (InvalidDataException) { }
+                        if (!keepMsiLog && !string.IsNullOrEmpty(msiLogFile)) { try { if (File.Exists(msiLogFile)) File.Delete(msiLogFile); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+                    }
+                }
+
+                if (!installedOk && string.IsNullOrEmpty(fbUrl))
+                {
+                    AppendLog(name + " solo se instala mediante WinGet. Asegúrate de tener WinGet (Instalador de aplicación de Microsoft Store) actualizado e inténtalo de nuevo.", "warn", "Instalación");
+                    SetStatus("✕ No se pudo instalar " + name + " (solo disponible por WinGet)", "Consulta Actividad");
+                }
+                CompleteOperation(activity, installedOk, name + (installedOk ? ": instalado" : ": no se pudo instalar"));
+                if (installedOk)
+                {
+                    RunOnUi(() =>
+                    {
+                        if (_selectedApps.Remove(id))
+                            SyncAppSelectionVisuals(new[] { id });
+                    });
+                }
+                if (refreshAfter) await RefreshInstalledAppsNativeAsync();
+                if (installedOk)
+                {
+                    SetStatus("● " + name + " instalado correctamente", "Listo");
+                }
+                return installedOk;
             }
-            CompleteOperation(activity, installedOk, name + (installedOk ? ": instalado" : ": no se pudo instalar"));
-            if (refreshAfter) await RefreshInstalledAppsNativeAsync();
-            if (installedOk)
+            catch (TimeoutException ex)
             {
-                SetStatus("● " + name + " instalado correctamente", "Listo");
+                CompleteOperation(activity, false, name + ": " + ex.Message);
+                throw;
             }
-            return installedOk;
+            catch (OperationCanceledException)
+            {
+                AppendLog("Instalación de " + name + " cancelada por el usuario.", "warn", "Instalación");
+                CompleteOperation(activity, false, name + ": cancelado");
+                throw;
+            }
         }
 
         private async Task InstallSelectedAppsBatchAsync()
         {
+            if (InstallerStillRunning()) return;
+            if (_softwareCancel != null)
+            {
+                SetStatus("Ya hay una operación de software en curso.", "Software");
+                return;
+            }
             var chosen = _apps.Where(a => _selectedApps.Contains(GetStr(a, "id"))).ToList();
             if (chosen.Count == 0)
             {
                 SetStatus("Selecciona al menos una aplicación primero", "Software");
                 return;
             }
-            var activity = BeginOperation("Instalar " + chosen.Count + " aplicaciones", "Instalación", chosen.Count);
-            int okCount = 0;
-            int failCount = 0;
-            for (int i = 0; i < chosen.Count; i++)
+            using (var cts = new System.Threading.CancellationTokenSource())
             {
-                StepOperation(activity, GetStr(chosen[i], "name"), true, false);
-                if (await InstallSingleAppCoreAsync(chosen[i], false)) okCount++;
-                else failCount++;
+                _softwareCancel = cts;
+                _softwareInstallerRunning = false;
+                UpdateSoftwareCancelButton(true);
+                var activity = BeginOperation("Instalar " + chosen.Count + " aplicaciones", "Instalación", chosen.Count);
+                int okCount = 0;
+                int failCount = 0;
+                bool cancelled = false;
+                try
+                {
+                    for (int i = 0; i < chosen.Count; i++)
+                    {
+                        if (cts.Token.IsCancellationRequested) { cancelled = true; break; }
+                        StepOperation(activity, GetStr(chosen[i], "name"), true, false);
+                        if (await InstallSingleAppCoreAsync(chosen[i], false, cts.Token)) okCount++;
+                        else failCount++;
+                    }
+                }
+                catch (TimeoutException ex)
+                {
+                    CompleteOperation(activity, false, "Lote interrumpido. " + ex.Message);
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled = true;
+                }
+                finally
+                {
+                    if (Object.ReferenceEquals(_softwareCancel, cts))
+                    {
+                        _softwareCancel = null;
+                        _softwareInstallerRunning = false;
+                        UpdateSoftwareCancelButton(false);
+                    }
+                }
+                await RefreshInstalledAppsNativeAsync();
+                string summary;
+                if (cancelled)
+                {
+                    summary = "Lote cancelado (" + okCount + " instaladas" + (failCount > 0 ? " · " + failCount + " con error" : "") + ")";
+                    AppendLog(summary, "warn", "Instalación");
+                }
+                else
+                {
+                    summary = failCount == 0
+                        ? "Se instalaron " + okCount + " aplicaciones"
+                        : okCount + " instaladas · " + failCount + " con error";
+                }
+                CompleteOperation(activity, !cancelled && failCount == 0, summary);
+                SetStatus((!cancelled && failCount == 0 ? "● " : "▲ ") + summary, (!cancelled && failCount == 0) ? "Listo" : "Consulta Actividad");
             }
-            await RefreshInstalledAppsNativeAsync();
-            string summary = failCount == 0
-                ? "Se instalaron " + okCount + " aplicaciones"
-                : okCount + " instaladas · " + failCount + " con error";
-            CompleteOperation(activity, failCount == 0, summary);
-            SetStatus((failCount == 0 ? "● " : "▲ ") + summary, failCount == 0 ? "Listo" : "Consulta Actividad");
         }
+
+        private const string CrossAccountUpgradeWarning = "Blackwall se abrió con otra cuenta. Abre Blackwall desde tu cuenta para evitar actualizar las aplicaciones personales del administrador.";
 
         private async Task UpgradeAllAppsAsync()
         {
+            if (_sessionAccount != null)
+            {
+                SetStatus("Actualizar todo no está disponible", CrossAccountUpgradeWarning);
+                return;
+            }
+            if (InstallerStillRunning()) return;
+            if (_softwareCancel != null)
+            {
+                SetStatus("Ya hay una operación de software en curso.", "Software");
+                return;
+            }
             string wingetPath = ResolveWingetExecutablePath();
             if (string.IsNullOrEmpty(wingetPath))
             {
@@ -4039,45 +5640,92 @@ $inventory = @(
                 SetStatus("▲ WinGet no está disponible en este equipo", "Consulta Actividad");
                 return;
             }
-            SetStatus("Actualizando todas las apps del PC (winget upgrade --all --silent)...", "WinGet Nativo");
-            bool upToDate = false;
-            bool updated = await RunOperationAsync("Actualizar todas las aplicaciones", "Instalación", op => Task.Run(() =>
+            using (var cts = new System.Threading.CancellationTokenSource())
             {
-                StepOperation(op, "WinGet · upgrade --all");
-                int code;
-                string res = RunSystemToolDirect(wingetPath, "upgrade --all --include-unknown --silent --accept-package-agreements --accept-source-agreements --disable-interactivity", out code, 1800000);
-                if (!string.IsNullOrWhiteSpace(res)) AppendLog(LastMeaningfulLines(res, 5), "WINGET");
-                if (!IsWingetSuccessCode(code)) throw new InvalidOperationException("WinGet devolvió el código " + code);
-                if (code == -1978335189)
+                _softwareCancel = cts;
+                _softwareInstallerRunning = false;
+                UpdateSoftwareCancelButton(true);
+                SetStatus("Actualizando todas las apps del PC (winget upgrade --all --silent)...", "WinGet Nativo");
+                bool upToDate = false;
+                bool cancelled = false;
+                List<string> upgradeFailures = null;
+                bool updated = false;
+                try
                 {
-                    upToDate = true;
-                    AppendLog("Todas las aplicaciones ya están en la última versión.", "WINGET");
-                    return "Todas las aplicaciones ya están al día";
+                    updated = await RunOperationAsync("Actualizar todas las aplicaciones", "Instalación", op => Task.Run(() =>
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        StepOperation(op, "WinGet · upgrade --all");
+                        int code;
+                        string res;
+                        SetSoftwareInstallerRunning(true);
+                        try
+                        {
+                            res = RunSystemToolDirect(wingetPath, "upgrade --all --source winget --include-unknown --silent --accept-package-agreements --accept-source-agreements --disable-interactivity", out code, 1800000, cts.Token, false);
+                        }
+                        finally
+                        {
+                            SetSoftwareInstallerRunning(false);
+                        }
+                        if (!string.IsNullOrWhiteSpace(res)) AppendLog(LastMeaningfulLines(res, 5), "WINGET");
+                        var failures = ParseWingetUpgradeFailures(res);
+                        if (failures.Count > 0)
+                        {
+                            upgradeFailures = failures;
+                            AppendLog("Resumen de fallos al actualizar (" + failures.Count + "):\n• " + string.Join("\n• ", failures), "error", "Instalación");
+                            string brief = failures.Count == 1
+                                ? failures[0]
+                                : failures.Count + " apps fallaron: " + string.Join("; ", failures.Take(2)) + (failures.Count > 2 ? "; …" : "");
+                            throw new InvalidOperationException("No se pudieron actualizar todas las apps (" + brief + ")");
+                        }
+                        if (!IsWingetSuccessCode(code))
+                        {
+                            string tail = string.IsNullOrWhiteSpace(res) ? "" : " — " + LastMeaningfulLines(res, 2);
+                            throw new InvalidOperationException("WinGet devolvió el código " + code + tail);
+                        }
+                        if (code == -1978335189)
+                        {
+                            upToDate = true;
+                            AppendLog("Todas las aplicaciones ya están en la última versión.", "WINGET");
+                            return "Todas las aplicaciones ya están al día";
+                        }
+                        return "Aplicaciones actualizadas";
+                    }, cts.Token));
                 }
-                return "Aplicaciones actualizadas";
-            }));
-            await RefreshInstalledAppsNativeAsync();
-            if (updated) SetStatus(upToDate ? "● Todas las aplicaciones ya están al día" : "● Todas las aplicaciones actualizadas", "Listo");
+                catch (OperationCanceledException)
+                {
+                    cancelled = true;
+                    AppendLog("Actualización masiva cancelada por el usuario.", "warn", "Instalación");
+                }
+                finally
+                {
+                    if (Object.ReferenceEquals(_softwareCancel, cts))
+                    {
+                        _softwareCancel = null;
+                        _softwareInstallerRunning = false;
+                        UpdateSoftwareCancelButton(false);
+                    }
+                }
+                await RefreshInstalledAppsNativeAsync();
+                if (cancelled) SetStatus("▲ Actualización masiva cancelada por el usuario", "Cancelado");
+                else if (upgradeFailures != null && upgradeFailures.Count > 0)
+                    SetStatus("▲ Actualizar todo terminó con " + upgradeFailures.Count + " fallo(s): " + string.Join("; ", upgradeFailures.Take(2)), "Consulta Actividad");
+                else if (updated) SetStatus(upToDate ? "● Todas las aplicaciones ya están al día" : "● Todas las aplicaciones actualizadas", "Listo");
+            }
         }
 
         // ====================================================================
         // PUNTOS DE RESTAURACIÓN NATIVOS WMI (SIN POWERSHELL)
         // ====================================================================
-        private uint InvokeSystemRestore(string method, string argument)
+        private uint InvokeSystemRestore(string drive)
         {
             try
             {
                 using (var sr = new ManagementClass(new ManagementScope("\\\\localhost\\root\\default"), new ManagementPath("SystemRestore"), new ObjectGetOptions()))
                 {
-                    ManagementBaseObject inParams = sr.GetMethodParameters(method);
-                    if (method == "Enable") inParams["Drive"] = argument;
-                    else
-                    {
-                        inParams["Description"] = argument;
-                        inParams["RestorePointType"] = 12; // MODIFY_SETTINGS
-                        inParams["EventType"] = 100;       // BEGIN_SYSTEM_CHANGE
-                    }
-                    return Convert.ToUInt32(sr.InvokeMethod(method, inParams, null)["ReturnValue"]);
+                    ManagementBaseObject inParams = sr.GetMethodParameters("Enable");
+                    inParams["Drive"] = drive;
+                    return Convert.ToUInt32(sr.InvokeMethod("Enable", inParams, null)["ReturnValue"]);
                 }
             }
             catch (Exception) { return uint.MaxValue; }
@@ -4124,32 +5772,68 @@ $inventory = @(
 
         private string _restorePointStatus = "none";
 
+        // Publish results on the UI thread, including checks started by Ceito and background reads.
+        private void SetRestorePointState(Dictionary<string, object> record, string status, string ceitoStatus)
+        {
+            if (_restorePointRecord == record && _restorePointStatus == status && _ceitoRestoreStatus == ceitoStatus) return;
+            _restorePointRecord = record;
+            _restorePointStatus = status;
+            _ceitoRestoreStatus = ceitoStatus;
+            _cachedPages.Remove("hardware");
+            _cachedPages.Remove("safety");
+        }
+
+        private async Task<string> VerifyRestorePointAsync(bool fromCeito = false)
+        {
+            var record = _restorePointRecord;
+            string status;
+            try { status = await _checkRestorePoint(); }
+            catch (Exception) { status = "none"; }
+            // A slow check of the previous point must not overwrite a newly created point.
+            if (record != _restorePointRecord) return _restorePointStatus;
+            bool wizard = _activeTab == "ceito" && (fromCeito || _ceitoRestoreStatus != null);
+            bool changed = _restorePointStatus != status;
+            SetRestorePointState(record, status, wizard ? status : null);
+            // The user may have returned to a cached page while Ceito was checking.
+            if (changed && !_readTasks.ContainsKey("safety") &&
+                ((_activeTab == "hardware" && _hardware != null) || _activeTab == "safety")) RenderCurrentTab();
+            return status;
+        }
+
+        private Task<string> CheckRecordedRestorePointAsync()
+        {
+            var record = _restorePointRecord;
+            return Task.Run(() => CheckRecordedRestorePoint(record));
+        }
+
         // "ok" only while Windows still has the point Blackwall verified (in its list or as its shadow copy);
         // "deleted" when both are gone.
-        private string CheckRecordedRestorePoint()
+        private string CheckRecordedRestorePoint(Dictionary<string, object> record)
         {
-            if (!IsAdministrator()) return _restorePointStatus = "unavailable";
-            if (_restorePointRecord == null) return _restorePointStatus = "none";
+            if (!IsAdministrator()) return "unavailable";
+            if (record == null) return "none";
             // An unreadable list is not "needs admin": offering to create one surfaces the real error.
             try
             {
-                long sequence = Convert.ToInt64(_restorePointRecord["sequence"]);
-                string shadow = GetStr(_restorePointRecord, "shadowId");
+                long sequence = Convert.ToInt64(record["sequence"]);
+                string shadow = GetStr(record, "shadowId");
                 bool listed = ListRestorePoints().Any(p => GetWmiLong(p, "SequenceNumber", -1) == sequence);
                 bool snapshot = shadow.Length > 0 && SystemShadowCopies().Any(s => string.Equals(s.Key, shadow, StringComparison.OrdinalIgnoreCase));
-                return _restorePointStatus = listed || snapshot ? "ok" : "deleted";
+                return listed || snapshot ? "ok" : "deleted";
             }
-            catch (Exception) { return _restorePointStatus = "none"; }
+            catch (Exception) { return "none"; }
         }
 
         private async Task<string> CreateVerifiedRestorePointAsync()
         {
+            Dictionary<string, object> record = null;
             string error = await Task.Run(() =>
             {
-                try { return CreateVerifiedRestorePointCore(); }
+                try { return CreateVerifiedRestorePointCore(out record); }
                 catch (Exception ex) { return "No se pudo crear o comprobar el punto de restauración: " + ex.Message; }
             });
             if (error != null) { AppendLog(error, "warn", "Seguridad"); return error; }
+            SetRestorePointState(record, "ok", null);
             try { SaveJournal(); }
             catch (Exception ex) { return "El punto de restauración se creó, pero no se pudo guardar su registro: " + ex.Message; }
             AppendLog("Punto de restauración " + RestorePointSummary() + " creado y verificado en Windows.", "SAFETY");
@@ -4159,8 +5843,9 @@ $inventory = @(
         // The 24 h creation limit is lifted just for this call and restored afterwards with its original type.
         // Success is never Windows' word alone: the new point must show up in its list (by our unique description)
         // or as a new shadow copy of the system volume. Returns null on success, otherwise the reason shown.
-        private string CreateVerifiedRestorePointCore()
+        private string CreateVerifiedRestorePointCore(out Dictionary<string, object> record)
         {
+            record = null;
             if (!IsAdministrator()) return "Abre Blackwall como administrador para crear puntos de restauración.";
             string drive = Path.GetPathRoot(Environment.SystemDirectory);
             string description = "Blackwall · antes de optimizar · " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " · " + Guid.NewGuid().ToString("N").Substring(0, 6);
@@ -4179,7 +5864,7 @@ $inventory = @(
                 using (var k = Registry.LocalMachine.CreateSubKey(limitKey)) k.SetValue("SystemRestorePointCreationFrequency", 0, RegistryValueKind.DWord);
                 code = RestorePointApi.Create(description, out sequence);
                 // 1058: System Protection is off on the Windows drive, which the dialog said Blackwall turns on.
-                if (code == 1058 && InvokeSystemRestore("Enable", drive) == 0) code = RestorePointApi.Create(description, out sequence);
+                if (code == 1058 && InvokeSystemRestore(drive) == 0) code = RestorePointApi.Create(description, out sequence);
             }
             finally
             {
@@ -4199,7 +5884,7 @@ $inventory = @(
                     || (GetWmiLong(p, "SequenceNumber", -1) == sequence && !listedBefore.Contains(sequence)));
                 var shadow = SystemShadowCopies().Where(s => !shadowsBefore.Contains(s.Key) && s.Value >= started).OrderByDescending(s => s.Value).FirstOrDefault();
                 if (listed == null && shadow.Key == null) continue;
-                _restorePointRecord = new Dictionary<string, object>
+                record = new Dictionary<string, object>
                 {
                     { "sequence", listed != null ? GetWmiLong(listed, "SequenceNumber", sequence) : sequence },
                     { "description", description },
@@ -4210,9 +5895,8 @@ $inventory = @(
                 {
                     // Listed but its shadow copy not identified yet: take the newest one created since we started.
                     var any = SystemShadowCopies().Where(s => s.Value >= started).OrderByDescending(s => s.Value).FirstOrDefault();
-                    _restorePointRecord["shadowId"] = any.Key ?? "";
+                    record["shadowId"] = any.Key ?? "";
                 }
-                _restorePointStatus = "ok";
                 return null;
             }
             return "Windows aceptó crear el punto #" + sequence + ", pero no aparece en su lista ni como copia de seguridad del disco tras 30 segundos. No se aplicará ningún cambio; vuelve a intentarlo o revisa la protección del sistema.";
@@ -4281,16 +5965,16 @@ $inventory = @(
 
         private async Task<bool> EnsureRestorePointCoreAsync()
         {
-            string status = await Task.Run(() => CheckRecordedRestorePoint());
+            string status = await VerifyRestorePointAsync();
             return status == "ok" || ShowRestorePointDialog(status);
         }
 
         // A point that disappeared (System Protection off, disk cleanup, quota) is demanded again right away.
         private async Task WatchRestorePointAsync()
         {
-            if (_restorePointRecord == null || UpdateOnly || _restorePointDialogOpen) return;
+            if (_restorePointRecord == null || _restorePointDialogOpen) return;
             _lastRestorePointWatch = DateTime.UtcNow;
-            string status = await Task.Run(() => CheckRecordedRestorePoint());
+            string status = await VerifyRestorePointAsync();
             if (status == "deleted" && IsVisible && _otaDialog == null) ShowRestorePointDialog(status);
         }
 
@@ -4348,7 +6032,7 @@ $inventory = @(
                 : status == "unavailable"
                     ? "Blackwall solo cambia el sistema con un punto de restauración verificado, y para crearlo y comprobarlo necesita abrirse como administrador."
                     : "Antes de cambiar el sistema, Blackwall crea un punto de restauración y comprueba que Windows lo guardó.", TextPrimary));
-            if (status != "unavailable") body.Children.Add(DialogText("Si la protección del sistema está desactivada en C:, Blackwall la activará para poder crearlo.", TextSecondary, 12));
+            if (status != "unavailable") body.Children.Add(DialogText("Si la protección del sistema está desactivada en la unidad del sistema, Blackwall la activará para poder crearlo.", TextSecondary, 12));
             TextBlock message = DialogText("", TextSecondary, 12);
             message.Visibility = Visibility.Collapsed;
             body.Children.Add(message);
@@ -4395,7 +6079,7 @@ $inventory = @(
                 string risk = GetStr(t, "riskLevel");
                 string title = GetStr(t, "shortTitle"); if (string.IsNullOrEmpty(title)) title = GetStr(t, "title");
                 string summary = GetStr(t, "summary"); if (string.IsNullOrEmpty(summary)) summary = GetStr(t, "description");
-                string warning = GetStr(t, "riskWarning");
+                string warning = TweakWarning(t);
                 var row = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
                 var box = new CheckBox { IsChecked = !IsRiskyTweak(t), Foreground = TextPrimary, Content = new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap } };
                 System.Windows.Automation.AutomationProperties.SetName(box, title);
@@ -4475,6 +6159,12 @@ $inventory = @(
 
         internal async Task RevertRecordedChangesAsync(Func<Dictionary<string, object>, bool> include)
         {
+            if (await RestoreRecordedChangesAsync(include)) await _restartExplorer();
+        }
+
+        private async Task<bool> RestoreRecordedChangesAsync(Func<Dictionary<string, object>, bool> include)
+        {
+            bool restartExplorer = false;
             var ordered = _changes.AsEnumerable().Reverse().Where(include).ToList();
             var activity = BeginOperation("Revertir todos los cambios", "Optimización", ordered.Count);
             var failed = new List<string>();
@@ -4484,6 +6174,13 @@ $inventory = @(
             {
                 string title = GetStr(change, "title");
                 var targets = ConvertToDictList(change["restoreOps"]).Select(RestoreTarget).Where(t => t != null).ToList();
+                if (_sessionAccount != null && TouchesUserHive(change))
+                {
+                    failed.Add(title);
+                    targets.ForEach(t => blocked.Add(t));
+                    AppendLog(title + ": no se revirtió porque Blackwall se abrió con otra cuenta.", "warn", "Optimización");
+                    continue;
+                }
                 // An older entry holds the values from *before* a change that could not be undone: replaying it on
                 // top would lose the original for good, so it waits in the journal. Unrelated entries still revert.
                 if (targets.Any(blocked.Contains)) { held++; AppendLog(title + ": en espera, toca un valor que no se pudo revertir", "warn", "Optimización"); continue; }
@@ -4500,6 +6197,7 @@ $inventory = @(
                 });
                 if (error != null) { failed.Add(title); targets.ForEach(t => blocked.Add(t)); AppendLog(title + ": " + error, "ERROR"); continue; }
                 _changes.Remove(change);
+                if (ExplorerShellTweaks.Contains(GetStr(change, "id").Split('#')[0])) restartExplorer = true;
                 reverted++;
                 // Saved after every entry: a crash halfway never replays an already reverted change.
                 try { SaveJournal(); } catch (Exception ex) { AppendLog("No se pudo actualizar el registro de cambios: " + ex.Message, "warn", "Seguridad"); }
@@ -4507,8 +6205,9 @@ $inventory = @(
             string summary = reverted + " de " + ordered.Count + " cambios revertidos" + (failed.Count > 0 ? " · no se pudo revertir: " + string.Join(", ", failed) + (held > 0 ? " · " + held + " en espera para no perder sus valores originales" : "") + "; revisa Actividad" : "");
             CompleteOperation(activity, failed.Count == 0, summary);
             SetStatus((failed.Count == 0 ? "● " : "▲ ") + summary, failed.Count == 0 ? "Listo" : "Consulta la consola");
-            await RefreshTweaksStateNativeAsync();
-            RenderCurrentTab();
+            await RefreshTweaksAfterChangeAsync();
+            if (CurrentModuleKey() != "tweaks") RenderCurrentTab();
+            return restartExplorer;
         }
 
         // ====================================================================
@@ -4664,6 +6363,40 @@ $inventory = @(
 
         internal bool TweakAvailable(Dictionary<string, object> t) { return UnmetRequirement(t) == null; }
 
+        // Processors where a tweak applies but can backfire; shown on the card and in the confirmation dialog.
+        internal static string CpuWarning(string id, string cpu, int cores, int threads)
+        {
+            cpu = cpu ?? "";
+            // Intel hybrid (12th gen on): P-cores run two threads and E-cores one, so threads land between cores and
+            // 2 × cores; Core Ultra is always hybrid, even without Hyper-Threading. With Hyper-Threading off
+            // (threads == cores) a 12th–14th gen part is hybrid when it has more than 6 cores.
+            // shortcut: P-core-only parts top out at 6 cores (i5-12400/12600), so a hybrid with HT off and ≤ 6 cores (i3-1215U) is missed; read the model table if that matters.
+            bool hybrid = cpu.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0
+                && (Regex.IsMatch(cpu, @"Core\s*(\(TM\))?\s*Ultra", RegexOptions.IgnoreCase) || (cores > 0 && threads > cores && threads < 2 * cores)
+                    || (cores > 6 && threads == cores && Regex.IsMatch(cpu, @"\b1[234]th\s+Gen\b", RegexOptions.IgnoreCase)));
+            // Every Ryzen 9 X3D (7900X3D, 7950X3D, 7945HX3D, 9900X3D, 9950X3D) has two CCDs and only one carries the 3D V-Cache.
+            bool dualCcdX3d = Regex.IsMatch(cpu, @"Ryzen\s+9\s+(PRO\s+)?\d{4}[A-Z]*X3D", RegexOptions.IgnoreCase);
+            if (id == "desktop_ultimate_performance_plan" && dualCcdX3d)
+                return "Tu Ryzen 9 X3D tiene dos CCD: el driver de AMD lleva los juegos al CCD con 3D V-Cache apoyándose en el plan Equilibrado, y Máximo rendimiento puede empeorar los FPS. AMD recomienda Equilibrado.";
+            if (id == "desktop_ultimate_performance_plan" && hybrid)
+                return "Tu Intel combina núcleos P y E: este plan sube el consumo y la temperatura sin garantizar más FPS, porque Windows ya reparte los hilos entre ambos tipos de núcleo.";
+            if (id == "ceito_power_throttling_off" && hybrid)
+                return "Tu Intel combina núcleos P y E: Power Throttling ayuda a Windows a enviar las tareas en segundo plano a los núcleos de eficiencia. Desactivarlo probablemente deje más trabajo en los núcleos P, con más consumo y calor.";
+            return null;
+        }
+
+        private string CpuWarningFor(Dictionary<string, object> t)
+        {
+            var cpu = _hardware == null ? null : GetDict(_hardware, "cpu");
+            return cpu == null ? null : CpuWarning(GetStr(t, "id"), GetStr(cpu, "name"), GetInt(cpu, "physicalCores"), GetInt(cpu, "logicalThreads"));
+        }
+
+        // The catalog's own warning plus the one for this processor, if any.
+        private string TweakWarning(Dictionary<string, object> t)
+        {
+            return string.Join(" ", new[] { GetStr(t, "riskWarning"), CpuWarningFor(t) }.Where(s => !string.IsNullOrEmpty(s)));
+        }
+
         private bool IsTweakOn(Dictionary<string, object> t)
         {
             bool on;
@@ -4681,22 +6414,32 @@ $inventory = @(
             return present ? IsTweakActive(t, activeScheme) : GetBool(t, "defaultOn");
         }
 
+        private bool IsActiveLeftover(Dictionary<string, object> t)
+        {
+            return IsTweakOn(t) && !TweakAvailable(t);
+        }
+
         // Undoes, in one go, every active tweak this PC should not have. With no saved values the catalog's are
         // written, and each one is journaled first so Revertir todo can still undo it.
         internal async Task RevertLeftoversAsync(List<Dictionary<string, object>> leftovers)
         {
-            if (!TryBeginSystemChange("Aviso: revertir ajustes que no corresponden al equipo")) return;
+            var active = leftovers.Where(IsActiveLeftover).ToList();
+            if (active.Count == 0 || !TryBeginSystemChange("Aviso: revertir ajustes que no corresponden al equipo")) return;
             try
             {
-                if (!_confirmLeftoverRevert(leftovers)) return;
+                if (!_confirmLeftoverRevert(active)) return;
                 var failed = new List<string>();
-                foreach (var t in leftovers)
+                int reverted = 0;
+                foreach (var t in active)
                 {
-                    try { await _executeTweakAction(t, false); }
+                    // A refresh during confirmation or a previous undo may have invalidated this item.
+                    if (!IsActiveLeftover(t)) continue;
+                    try { await _executeTweakAction(t, false); reverted++; }
                     catch (Exception ex) { failed.Add(GetStr(t, "shortTitle")); AppendLog(GetStr(t, "shortTitle") + ": " + ex.Message, "ERROR"); }
                 }
-                await RefreshTweaksStateNativeAsync();
-                SetStatus(failed.Count == 0 ? "● Revertidos " + leftovers.Count + " ajustes que no correspondían a este equipo" : "▲ No se pudieron revertir: " + string.Join(", ", failed), failed.Count == 0 ? "Reinicia para completar" : "Consulta la consola");
+                await RefreshTweaksAfterChangeAsync();
+                if (reverted == 0 && failed.Count == 0) return;
+                SetStatus(failed.Count == 0 ? "● Revertidos " + reverted + " ajustes que no correspondían a este equipo" : "▲ No se pudieron revertir: " + string.Join(", ", failed), failed.Count == 0 ? "Reinicia para completar" : "Consulta la consola");
             }
             finally { EndSystemChange(); }
         }
@@ -4718,24 +6461,30 @@ $inventory = @(
                 if (!_confirmFullReset(detected, journaled)) return;
                 var activity = BeginOperation("Restablecer todo lo de Blackwall", "Optimización", 2);
                 StepOperation(activity, "Valores guardados por Blackwall (" + journaled + ")");
-                if (journaled > 0) await RevertRecordedChangesAsync(blackwallChange);
+                bool restartExplorer = journaled > 0 && await RestoreRecordedChangesAsync(blackwallChange);
                 // Whatever stays journaled (a value Windows refused) is retried below through its own tweak; the
                 // rest of the PC is still reset instead of stopping at the first refusal.
-                await RefreshTweaksStateNativeAsync();
+                if (journaled == 0) await RefreshTweaksStateNativeAsync();
                 var remaining = _tweaks.Where(IsTweakOn).ToList();
                 StepOperation(activity, "Ajustes detectados sin valores guardados (" + remaining.Count + ")");
                 var errors = new Dictionary<string, string>();
                 var journalBefore = new HashSet<Dictionary<string, object>>(_changes);
                 foreach (var t in remaining)
                 {
-                    try { await _executeTweakAction(t, false); }
+                    try
+                    {
+                        if (_sessionAccount != null && TouchesUserHive(t)) throw new InvalidOperationException("Blackwall se abrió con otra cuenta.");
+                        await _executeTweakAction(t, false);
+                        if (ExplorerShellTweaks.Contains(GetStr(t, "id"))) restartExplorer = true;
+                    }
                     catch (Exception ex) { errors[GetStr(t, "id")] = ex.Message; AppendLog(GetStr(t, "shortTitle") + ": " + ex.Message, "ERROR"); }
                 }
-                await RefreshTweaksStateNativeAsync();
+                if (remaining.Count > 0) await RefreshTweaksAfterChangeAsync();
+                if (restartExplorer) await _restartExplorer();
                 // Those catalog resets were journaled only so a crash halfway could be undone. Once a tweak is back
                 // on Windows' values its entry would keep the red link counting it (and a second click would replay
                 // Blackwall's values first), so it goes; an entry whose reset failed stays to keep the old values.
-                _changes.RemoveAll(c => !journalBefore.Contains(c) && GetStr(c, "id").EndsWith("#restablecer")
+                int discarded = _changes.RemoveAll(c => !journalBefore.Contains(c) && GetStr(c, "id").EndsWith("#restablecer")
                     && !_tweaks.Any(t => GetStr(t, "id") + "#restablecer" == GetStr(c, "id") && IsTweakOn(t)));
                 try { SaveJournal(); } catch (Exception ex) { AppendLog("No se pudo actualizar el registro de cambios: " + ex.Message, "warn", "Seguridad"); }
 
@@ -4757,7 +6506,7 @@ $inventory = @(
                 string summary = notDone.Count == 0 ? "Todo lo de Blackwall está restablecido. Reinicia Windows para completarlo." : done.Count + " restablecidos · " + notDone.Count + " no se pudieron restablecer: " + string.Join(", ", notDone.Select(p => p.Key));
                 CompleteOperation(activity, notDone.Count == 0, summary);
                 SetStatus((notDone.Count == 0 ? "● " : "▲ ") + summary, notDone.Count == 0 ? "Reinicia para completar" : "Consulta Actividad");
-                RenderCurrentTab();
+                if (discarded > 0 || (remaining.Count > 0 && CurrentModuleKey() != "tweaks")) RenderCurrentTab();
                 _reportFullReset(done, notDone);
             }
             finally { EndSystemChange(); }
@@ -4974,44 +6723,6 @@ $inventory = @(
             return "N/A";
         }
 
-        private bool CheckRegDword(RegistryKey root, string subKey, string name, int expected)
-        {
-            try
-            {
-                using (var k = root.OpenSubKey(subKey))
-                {
-                    if (k == null) return false;
-                    object v = k.GetValue(name);
-                    return v != null && Convert.ToInt32(v) == expected;
-                }
-            }
-            catch { return false; }
-        }
-
-        private bool CheckRegString(RegistryKey root, string subKey, string name, string expected)
-        {
-            try
-            {
-                using (var k = root.OpenSubKey(subKey))
-                {
-                    if (k == null) return false;
-                    object v = k.GetValue(name);
-                    return v != null && string.Equals(Convert.ToString(v), expected, StringComparison.OrdinalIgnoreCase);
-                }
-            }
-            catch { return false; }
-        }
-
-        private bool CheckRegKeyExists(RegistryKey root, string subKey)
-        {
-            try
-            {
-                using (var k = root.OpenSubKey(subKey))
-                    return k != null;
-            }
-            catch { return false; }
-        }
-
         private void CollectUninstallEntries(RegistryKey root, string path, List<KeyValuePair<string, string>> target)
         {
             try
@@ -5056,6 +6767,7 @@ $inventory = @(
 
         private void UpdateThemeBrushes()
         {
+            _cachedPages.Clear();
             if (_network != null) _network.Dark = _isDark;
             if (BgApp == null)
             {
@@ -5098,18 +6810,22 @@ $inventory = @(
             // WPF may freeze template resources; keep the mutable palette outside that dictionary.
             Resources["CyberFocusBrush"] = CyberCyanBrush.Clone();
             Resources["CyberTrackBrush"] = BorderSubtle.Clone();
+            Resources["ToolTipText"] = TextPrimary.Clone();
             Resources[SystemColors.HighlightBrushKey] = CyberCyanBrush.Clone();
             Resources[SystemColors.HighlightTextBrushKey] = BgSidebar.Clone();
-            Resources["MaterialSurface"] = MaterialGradient(_isDark ? "#1B1D27" : "#E3E6EB", _isDark ? "#10121A" : "#D4DAE2");
+            Resources["MaterialSurface"] = MaterialGradient(_isDark ? "#E61B1D27" : "#ECE3E6EB", _isDark ? "#DC10121A" : "#E6D4DAE2");
             Resources["MaterialButtonSurface"] = MaterialGradient(_isDark ? "#303947" : "#D9DEE6", _isDark ? "#141920" : "#BCC6D3");
             Resources["DashboardButtonSurface"] = MaterialGradient(_isDark ? "#252A32" : "#D9DEE6", _isDark ? "#090B0E" : "#BCC6D3");
             Resources["MaterialSilver"] = MaterialGradient(_isDark ? "#F4F7FC" : "#CBD3DE", _isDark ? "#AAB6C7" : "#AAB7C8");
+            Resources["SwitchOnTrack"] = _isDark ? SwitchOnTrackDark : SwitchOnTrackLight;
+            Resources["SwitchOnEdge"] = _isDark ? RiskLowText.Clone() : SwitchOnTrackLight;
             var edge = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
             edge.GradientStops.Add(new GradientStop(ColorHex(_isDark ? "#B3BECE" : "#B8C2CE"), 0));
             edge.GradientStops.Add(new GradientStop(ColorHex(_isDark ? "#424C5D" : "#8A96A5"), 0.19));
             edge.GradientStops.Add(new GradientStop(ColorHex(_isDark ? "#252D39" : "#C5CCD5"), 0.55));
             edge.GradientStops.Add(new GradientStop(ColorHex(_isDark ? "#8E9AAC" : "#8E9AAC"), 0.88));
             edge.GradientStops.Add(new GradientStop(ColorHex(_isDark ? "#303A49" : "#BCC7D6"), 1));
+            edge.Freeze();
             Resources["MaterialEdge"] = edge;
             var dashboardEdge = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
             SetDashboardEdgeMotion(false);
@@ -5128,7 +6844,9 @@ $inventory = @(
 
         private LinearGradientBrush MaterialGradient(string top, string bottom)
         {
-            return new LinearGradientBrush(ColorHex(top), ColorHex(bottom), new Point(0, 0), new Point(0, 1));
+            var brush = new LinearGradientBrush(ColorHex(top), ColorHex(bottom), new Point(0, 0), new Point(0, 1));
+            brush.Freeze();
+            return brush;
         }
 
         private void TriggerLogoGlitch()
@@ -5312,6 +7030,82 @@ $inventory = @(
                         </ControlTemplate></Setter.Value>
                     </Setter>
                 </Style>");
+            // Rounded metallic Blackwall CheckBox (replaces classic white Windows square across Software & WinUtil).
+            Resources[typeof(CheckBox)] = (Style)System.Windows.Markup.XamlReader.Parse(@"
+                <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='CheckBox'>
+                    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+                    <Setter Property='VerticalContentAlignment' Value='Center'/>
+                    <Setter Property='Cursor' Value='Hand'/>
+                    <Setter Property='Template'>
+                        <Setter.Value><ControlTemplate TargetType='CheckBox'>
+                            <Grid Background='Transparent'>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width='Auto'/>
+                                    <ColumnDefinition Width='*'/>
+                                </Grid.ColumnDefinitions>
+                                <Grid Width='20' Height='20' VerticalAlignment='Center'>
+                                    <Border x:Name='Box' CornerRadius='6'
+                                            Background='{DynamicResource MaterialButtonSurface}'
+                                            BorderBrush='{DynamicResource MaterialEdge}'
+                                            BorderThickness='1' SnapsToDevicePixels='True'>
+                                        <Grid>
+                                            <Border x:Name='Hover' Background='#18FFFFFF' Opacity='0' CornerRadius='5' IsHitTestVisible='False'/>
+                                            <Path x:Name='CheckMark' Data='M 4.5,10 L 8.2,13.6 L 15.2,6.2'
+                                                  Stroke='#FFFFFF' StrokeThickness='2.1' StrokeStartLineCap='Round'
+                                                  StrokeEndLineCap='Round' StrokeLineJoin='Round'
+                                                  Visibility='Collapsed' IsHitTestVisible='False'/>
+                                        </Grid>
+                                    </Border>
+                                    <Border x:Name='FocusRing' BorderBrush='{DynamicResource CyberFocusBrush}' BorderThickness='2'
+                                            Margin='-3' CornerRadius='8' IsHitTestVisible='False' Visibility='Hidden'/>
+                                </Grid>
+                                <ContentPresenter x:Name='ContentSite' Grid.Column='1' Margin='8,0,0,0'
+                                                  VerticalAlignment='{TemplateBinding VerticalContentAlignment}'
+                                                  HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
+                                                  RecognizesAccessKey='True'/>
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property='Content' Value='{x:Null}'>
+                                    <Setter TargetName='ContentSite' Property='Visibility' Value='Collapsed'/>
+                                </Trigger>
+                                <Trigger Property='IsMouseOver' Value='True'>
+                                    <Setter TargetName='Hover' Property='Opacity' Value='1'/>
+                                </Trigger>
+                                <Trigger Property='IsChecked' Value='True'>
+                                    <Setter TargetName='Box' Property='Background' Value='#8F1828'/>
+                                    <Setter TargetName='Box' Property='BorderBrush' Value='#FF8B80'/>
+                                    <Setter TargetName='CheckMark' Property='Visibility' Value='Visible'/>
+                                </Trigger>
+                                <Trigger Property='IsKeyboardFocused' Value='True'>
+                                    <Setter TargetName='FocusRing' Property='Visibility' Value='Visible'/>
+                                </Trigger>
+                                <Trigger Property='IsEnabled' Value='False'>
+                                    <Setter Property='Opacity' Value='0.4'/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate></Setter.Value>
+                    </Setter>
+                </Style>");
+            // Native Blackwall metallic ToolTip for 1.2s hover descriptions in WinUtil and Software.
+            Resources[typeof(ToolTip)] = (Style)System.Windows.Markup.XamlReader.Parse(@"
+                <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ToolTip'>
+                    <Setter Property='Foreground' Value='{DynamicResource ToolTipText}'/>
+                    <Setter Property='FontSize' Value='12'/>
+                    <Setter Property='MaxWidth' Value='360'/>
+                    <Setter Property='HasDropShadow' Value='False'/>
+                    <Setter Property='Template'>
+                        <Setter.Value><ControlTemplate TargetType='ToolTip'>
+                            <Border CornerRadius='10' Padding='12,9'
+                                    Background='{DynamicResource MaterialSurface}'
+                                    BorderBrush='{DynamicResource MaterialEdge}'
+                                    BorderThickness='1'>
+                                <ContentPresenter/>
+                            </Border>
+                        </ControlTemplate></Setter.Value>
+                    </Setter>
+                </Style>");
             Resources[typeof(ScrollBar)] = (Style)System.Windows.Markup.XamlReader.Parse(@"
                 <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
                        xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>
@@ -5391,8 +7185,7 @@ $inventory = @(
                 }
             }
             _logoBox.MouseLeftButtonUp += (s, e) => TriggerLogoGlitch();
-            _logoHalo = new System.Windows.Media.Effects.DropShadowEffect { Color = ColorHex("#EF4055"), BlurRadius = 3, ShadowDepth = 0, Opacity = 0.8 };
-            _logoBox.Effect = _logoHalo;
+            _logoBox.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = ColorHex("#EF4055"), BlurRadius = 3, ShadowDepth = 0, Opacity = 0.8 };
             brandStack.Children.Add(_logoBox);
 
             StackPanel titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -5417,7 +7210,7 @@ $inventory = @(
 
             string initialBadge = _hardware != null && _hardware.ContainsKey("chassis")
                 ? FormatChassisHeader(_hardware["chassis"] as Dictionary<string, object>)
-                : "SYSTEM INTERFACE // Inicializando";
+                : "Windows";
             _deviceBadgeText = new TextBlock
             {
                 Text = initialBadge,
@@ -5596,8 +7389,8 @@ $inventory = @(
 
             // 2. CUERPO CENTRAL
             Grid bodyGrid = new Grid();
-            _network = new GraphiteNetwork { Dark = _isDark };
-            Grid.SetColumnSpan(_network, 2);
+            _network = new GraphiteNetwork { Dark = _isDark, IsScrollActive = () => _deferredCards.Count > 0 || Stopwatch.GetTimestamp() < _pauseNetworkUntil };
+            Grid.SetColumn(_network, 1);
             bodyGrid.Children.Add(_network);
             bodyGrid.MouseMove += (s, e) => { if (MotionAllowed && _network.Running) _network.SetPointer(e.GetPosition(_network)); };
             bodyGrid.MouseLeave += (s, e) => _network.SetPointer(null);
@@ -5711,7 +7504,6 @@ $inventory = @(
             DockPanel footerDock = new DockPanel { LastChildFill = false };
             _statusText = new TextBlock
             {
-                Text = "○  AUDITORÍA PENDIENTE",
                 Foreground = TextSecondary,
                 VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 11.5,
@@ -5735,7 +7527,7 @@ $inventory = @(
 
             Button consoleJumpBtn = CreateStyledButton("Actividad ↗", false);
             consoleJumpBtn.Padding = new Thickness(10, 4, 10, 4);
-            consoleJumpBtn.Click += (s, e) => SwitchTab("monitor");
+            consoleJumpBtn.Click += (s, e) => { if (_activeTab != "monitor") SwitchTab("monitor"); };
             footerRight.Children.Add(consoleJumpBtn);
 
             DockPanel.SetDock(footerRight, Dock.Right);
@@ -5822,6 +7614,7 @@ $inventory = @(
             foreach (var kv in _navButtons)
             {
                 bool active = kv.Key == _activeTab;
+                if (kv.Value.Background == (active ? BgElevated : Brushes.Transparent)) continue;
                 kv.Value.Background = active ? BgElevated : Brushes.Transparent;
                 kv.Value.Foreground = active ? CyberCyanBrush : TextSecondary;
                 kv.Value.BorderBrush = active ? AccentBrush : Brushes.Transparent;
@@ -5829,16 +7622,58 @@ $inventory = @(
             }
         }
 
+        private long _pauseNetworkUntil;
+        private readonly Dictionary<string, Grid> _cachedPages = new Dictionary<string, Grid>();
+
         private void SwitchTab(string tabKey)
         {
             bool changed = _activeTab != tabKey;
             // Ceito's warning is shown every time the section is entered, not once per session.
-            if (tabKey != "ceito") { _ceitoUnlocked = false; _ceitoStep = 0; _ceitoRestoreStatus = null; _ceitoConfirmed = false; SetCeitoEdgeMotion(false); }
+            if (tabKey != "ceito")
+            {
+                _ceitoUnlocked = false; _ceitoStep = 0; _ceitoConfirmed = false; _ceitoDirection = 1;
+                if (_ceitoRestoreStatus != null) SetRestorePointState(_restorePointRecord, _restorePointStatus, null);
+            }
             _activeTab = tabKey;
             UpdateAmbientMotion();
             UpdateNavSelection();
-            RenderCurrentTab();
-            if (changed) _mainScroll.ScrollToTop();
+            if (changed && _pendingSearchId == null && tabKey != "ceito" && _cachedPages.ContainsKey(tabKey))
+            {
+                ResetPageControls();
+                // Coalesce rapid navigation before WPF reparents a live visual tree.
+                if (_mainScroll.IsLoaded)
+                {
+                    int generation = _deferredGeneration;
+                    Dispatcher.BeginInvoke(DispatcherPriority.DataBind, new Action(() =>
+                    {
+                        if (generation == _deferredGeneration) ShowCachedPage();
+                    }));
+                }
+                else ShowCachedPage();
+            }
+            else RenderCurrentTab();
+            _pauseNetworkUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 160 / 1000;
+        }
+
+        private void ShowCachedPage()
+        {
+            Grid page;
+            if (!_cachedPages.TryGetValue(_activeTab, out page)) { RenderCurrentTab(); return; }
+            _sectionSearch = page.Tag as TextBox;
+            if (_activeTab == "monitor") ((Action)page.Tag)();
+            MountPage(page);
+            _mainScroll.ScrollToTop();
+            _lastRenderedTab = _activeTab;
+            _lastRenderedReady = true;
+            UpdateActivityPanel();
+        }
+
+        private void MountPage(Grid page)
+        {
+            StopEntrances();
+            _motionPage = null;
+            _pageMotionCards.Clear();
+            _mainScroll.Content = page;
         }
 
         // ====================================================================
@@ -6024,30 +7859,72 @@ $inventory = @(
         // ====================================================================
         // RENDERIZADO CENTRAL DE CADA MÓDULO
         // ====================================================================
+        private void ResetPageControls()
+        {
+            SetCeitoMotion(false);
+            _ceitoWaitRotation = null;
+            // A page left mid-batch must never be served with missing rows.
+            if (_deferredCards.Count > 0 && _lastRenderedTab != null) _cachedPages.Remove(_lastRenderedTab);
+            _deferredCards.Clear();
+            _deferredGeneration++;
+            _sectionSearch = null;
+            if (!_cachedPages.ContainsKey("winutil"))
+            {
+                _syncWinUtilPreferences = null;
+                _winutilLeftovers = null;
+                _tweakCardUpdaters.Clear();
+                _winutilCheckboxes.Clear();
+                _winutilProfileButtons.Clear();
+                _winutilAppxBtn = null;
+                _winutilApplySelectedBtn = null;
+                _winutilRevertSelectedBtn = null;
+                _winutilSelectionSummary = null;
+            }
+            if (!_cachedPages.ContainsKey("apps"))
+            {
+                _installSelectedButton = null;
+                _upgradeAllButton = null;
+                _cancelSoftwareButton = null;
+                _softwareBatchBar = null;
+                _softwareBatchSummary = null;
+                _clearSoftwareSelectionButton = null;
+                _appInstallButtons.Clear();
+                _appCheckboxes.Clear();
+                _appCards.Clear();
+            }
+            _activityLogRows = null; _activityLogScroll = null; _activityLogEmpty = null; _activityOpsPanel = null; _activitySummary = null;
+            _monitorProcessPanel = null; _monitorProcessTitle = null;
+            _monitorProcessMemoryLabels.Clear();
+        }
+
         private void RenderCurrentTab()
         {
             if (_mainScroll == null) return;
-            SetCeitoMotion(false);
-            _ceitoEmblemScale = null; _ceitoWaitRotation = null;
+            _cachedPages.Remove(_activeTab);
+            // Ceito shares the WinUtil controls and must always reopen at the warning.
+            if (_activeTab == "ceito" && _ceitoUnlocked) _cachedPages.Remove("winutil");
             double previousOffset = _mainScroll.VerticalOffset;
             bool sameSection = _lastRenderedTab == _activeTab;
             bool restoreSearch = sameSection && _sectionSearch != null && _sectionSearch.IsKeyboardFocusWithin;
             int selectionStart = restoreSearch ? _sectionSearch.SelectionStart : 0;
             int selectionLength = restoreSearch ? _sectionSearch.SelectionLength : 0;
-            _tweakCardUpdaters.Clear();
-            _sectionSearch = null;
-            _installSelectedButton = null;
-            _activityLogRows = null; _activityLogScroll = null; _activityLogEmpty = null; _activityOpsPanel = null; _activitySummary = null;
-            _monitorProcessPanel = null; _monitorProcessTitle = null;
-            _monitorProcessMemoryLabels.Clear();
+            ResetPageControls();
 
             UIElement content = null;
             string moduleKey = CurrentModuleKey();
             // Refreshes of the same section and jumps to a search result keep every card in place (scroll position, BringIntoView).
-            if (!sameSection && _pendingSearchId == null) BeginProgressivePage();
-            else { _deferredCards.Clear(); _deferredGeneration++; _pageCardBudget = int.MaxValue; }
-            if (moduleKey != "hardware" && !_loadedModules.Contains(moduleKey))
-                content = CreateBanner(_readErrors.ContainsKey(moduleKey) ? "Lectura interrumpida" : "Preparando módulo", "El contenido estará disponible al completar la lectura. Puedes seguir navegando.");
+            _pageCardBudget = sameSection || _pendingSearchId != null ? int.MaxValue : _activeTab == "apps" ? 8 : 4;
+            bool winUtilError = _activeTab == "winutil" && !_loadedModules.Contains(moduleKey) &&
+                (_readErrors.ContainsKey("winutil") || _readErrors.ContainsKey(moduleKey));
+            if (winUtilError)
+            {
+                Button retry = CreateStyledButton("Intentar de nuevo", false);
+                retry.Click += async (s, e) => await RetryReadAsync("winutil");
+                content = CreateBanner("Lectura interrumpida", "No se pudo leer el estado de los ajustes de Windows.", retry);
+            }
+            else if (moduleKey != "hardware" && !_loadedModules.Contains(moduleKey))
+                content = _activeTab == "winutil" ? CreateBanner("WinUtil", "Ajustes y preferencias de Windows.") :
+                    CreateBanner(_readErrors.ContainsKey(moduleKey) ? "Lectura interrumpida" : "Preparando módulo", "El contenido estará disponible al completar la lectura. Puedes seguir navegando.");
             else switch (_activeTab)
             {
                 case "hardware":
@@ -6084,11 +7961,9 @@ $inventory = @(
                     HorizontalAlignment = HorizontalAlignment.Stretch
                 };
                 centeredWrap.Children.Add(content);
-                StopEntrances();
-                _motionPage = null;
-                _pageMotionCards.Clear();
-                _mainScroll.Content = centeredWrap;
+                MountPage(centeredWrap);
                 if (sameSection) _mainScroll.ScrollToVerticalOffset(previousOffset);
+                else _mainScroll.ScrollToTop();
                 if (restoreSearch && _sectionSearch != null)
                 {
                     TextBox search = _sectionSearch;
@@ -6099,21 +7974,28 @@ $inventory = @(
                     }));
                 }
                 bool ready = moduleKey == "hardware" ? _hardware != null : _loadedModules.Contains(moduleKey);
-                if (_lastRenderedTab != _activeTab || (!_lastRenderedReady && ready))
+                if (ready && _activeTab != "ceito" && (_activeTab != "winutil" || _hardware != null) && !_readErrors.ContainsKey(moduleKey))
+                {
+                    centeredWrap.Tag = _activeTab == "monitor" ? (object)CaptureMonitorControls() : _sectionSearch;
+                    _cachedPages[_activeTab] = centeredWrap;
+                }
+                if ((_activeTab != "ceito" || _ceitoUnlocked) && (_lastRenderedTab != _activeTab || (!_lastRenderedReady && ready)))
                 {
                     Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => AnimatePage(centeredWrap)));
                 }
                 _lastRenderedTab = _activeTab;
                 _lastRenderedReady = ready;
                 string target = _pendingSearchId;
-                if (target != null) Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
-                {
-                    if (_mainScroll.Content != centeredWrap) return;
-                    var card = MotionCards(centeredWrap).FirstOrDefault(c => Convert.ToString(c.Tag) == target);
-                    if (card != null) { card.BringIntoView(); _pendingSearchId = null; }
-                }));
+                if (target != null && (ready || _readErrors.ContainsKey(moduleKey) || winUtilError))
+                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                    {
+                        if (_mainScroll.Content != centeredWrap || _pendingSearchId != target) return;
+                        _pendingSearchId = null;
+                        var match = FindSearchTarget(centeredWrap, target);
+                        if (match != null) match.BringIntoView();
+                    }));
             }
-            if (!_loadedModules.Contains(moduleKey) && !_readErrors.ContainsKey(moduleKey))
+            if (!winUtilError && !_loadedModules.Contains(moduleKey) && !_readErrors.ContainsKey(moduleKey))
                 LoadModuleAsync(moduleKey);
             UpdateActivityPanel();
         }
@@ -6124,14 +8006,25 @@ $inventory = @(
         private UIElement BuildHardwareView()
         {
             StackPanel root = new StackPanel();
-            root.Children.Add(BuildDashboardSummary());
 
             if (_hardware == null)
             {
-                root.Children.Add(CreateBanner(
-                    _readErrors.ContainsKey("hardware") ? "Lectura de hardware interrumpida" : "Inicializando auditoría de hardware",
-                    _readErrors.ContainsKey("hardware") ? "No se completó la auditoría. Puedes reintentar desde el aviso de error o cambiar de módulo." : "Leyendo tablas SMBIOS, slots físicos de RAM, unidades NVMe/SSD y batería..."
-                ));
+                if (!_readTasks.ContainsKey("hardware") && _readErrors.ContainsKey("hardware"))
+                {
+                    var notice = new WrapPanel { Margin = new Thickness(0, 0, 0, 14) };
+                    notice.Children.Add(new TextBlock
+                    {
+                        Text = "No se pudo completar la auditoría de hardware.",
+                        Foreground = TextSecondary, TextWrapping = TextWrapping.Wrap,
+                        VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0)
+                    });
+                    Button retry = CreateStyledButton("Re-escanear", false);
+                    retry.Click += async (s, e) => await RetryReadAsync("hardware");
+                    notice.Children.Add(retry);
+                    var recovery = CreateCardContainer();
+                    recovery.Child = notice;
+                    root.Children.Add(recovery);
+                }
                 return root;
             }
 
@@ -6144,196 +8037,400 @@ $inventory = @(
             var storageList = ConvertToDictList(_hardware.ContainsKey("storage") ? _hardware["storage"] : null);
             var gpuList = ConvertToDictList(_hardware.ContainsKey("gpus") ? _hardware["gpus"] : null);
 
-            WrapPanel headerActions = new WrapPanel();
-            Button btnRescan = CreateStyledButton("🔄 Re-escanear", false);
-            btnRescan.Margin = new Thickness(0, 0, 8, 0);
-            btnRescan.Click += async (s, e) => await RefreshHardwareNativeAsync();
-            headerActions.Children.Add(btnRescan);
+            bool laptop = GetBool(chassis, "isLaptop");
+            string windows = (GetStr(osNet, "caption") + " " + GetStr(osNet, "displayVersion")).Trim();
+            string buildNum = GetStr(osNet, "buildNumber");
+            string uptime = GetStr(osNet, "uptime");
+            string certs = GetStr(mb, "secureBootCerts");
+            string sbState = GetStr(mb, "secureBoot");
+            bool sbActive = sbState.IndexOf("Activ", StringComparison.OrdinalIgnoreCase) >= 0 || sbState.IndexOf("Habilit", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool certOk = certs.IndexOf("Actualiz", StringComparison.OrdinalIgnoreCase) >= 0;
+            string tpmText = GetStr(mb, "tpmVersion");
+            bool tpmOk = tpmText.IndexOf("2.0", StringComparison.OrdinalIgnoreCase) >= 0 || tpmText.IndexOf("Activo", StringComparison.OrdinalIgnoreCase) >= 0 || tpmText.IndexOf("Listo", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            headerActions.Children.Add(CreateExportReportButton());
-            foreach (Button button in headerActions.Children) StyleDashboardButtonEdge(button);
+            // ── Cabecera Hero estilo Maqueta 1 (icono de equipo + identidad + píldoras + 4 botones en fila)
+            var hero = CreateCardContainer();
+            hero.Padding = new Thickness(20, 18, 20, 18);
+            hero.Margin = new Thickness(0, 0, 0, 14);
+            var heroDock = new DockPanel();
 
-            root.Children.Add(CreateBanner(
-                (GetBool(chassis, "isLaptop") ? "💻 " : "🖥️ ") + GetStr(chassis, "manufacturer") + " " + GetStr(chassis, "model") + " (" + GetStr(chassis, "deviceType") + ")",
-                "Serial BIOS: " + GetStr(chassis, "serialNumber") + "  •  SKU: " + GetStr(chassis, "sku") + "  •  Tiempo de Escaneo: " + GetStr(_hardware, "scannedAt"),
-                headerActions
-            ));
-
-            AdaptiveCardGrid row1 = new AdaptiveCardGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 14) };
-
-            row1.Children.Add(CreateKvCard("🏷️ 1. Identificación OEM y Chasis", GetStr(chassis, "deviceType"), new[,]
+            var actions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(14, 0, 0, 0) };
+            var scan = CreateStyledButton("Re-escanear", false);
+            scan.IsEnabled = !_readTasks.ContainsKey("hardware");
+            scan.Click += async (s, e) =>
             {
-                { "Tipo de Chasis", GetStr(chassis, "deviceType") },
-                { "Fabricante / Marca", GetStr(chassis, "manufacturer") },
-                { "Modelo Exacto", GetStr(chassis, "model") },
-                { "Serial BIOS / Service Tag", GetStr(chassis, "serialNumber") },
-                { "SKU del Sistema", GetStr(chassis, "sku") },
-                { "UUID SMBIOS", GetStr(chassis, "uuid") }
-            }));
-
-            row1.Children.Add(CreateKvCard("🔌 2. Placa Base, UEFI y TPM", GetStr(mb, "bootMode"), new[,]
+                scan.IsEnabled = false;
+                try { await RefreshHardwareNativeAsync(); }
+                finally { scan.IsEnabled = true; }
+            };
+            var review = CreateStyledButton("Revisar ajustes", true);
+            review.Click += (s, e) => SwitchTab("winutil");
+            var copy = CreateStyledButton("Copiar resumen", false);
+            copy.ToolTip = "Copiar informe sin datos identificativos";
+            copy.Click += (s, e) => CopyHardwareText(RenderHardwareReport("txt", true));
+            var exportBtn = CreateExportReportButton();
+            foreach (Button button in new[] { scan, review, copy, exportBtn })
             {
-                { "Placa Base", GetStr(mb, "manufacturer") + " " + GetStr(mb, "product") },
-                { "Serial Placa Base", GetStr(mb, "serialNumber") },
-                { "Versión / Fecha BIOS", GetStr(mb, "biosVersion") + " (" + GetStr(mb, "biosDate") + ")" },
-                { "Modo de Arranque", GetStr(mb, "bootMode") },
-                { "Estado Secure Boot", GetStr(mb, "secureBoot") },
-                { "Certificados 2023", GetStr(mb, "secureBootCerts") },
-                { "Módulo TPM", GetStr(mb, "tpmVersion") }
-            }));
+                if (button == scan) StyleDashboardButtonEdge(button);
+                button.Margin = new Thickness(0, 4, 8, 4);
+                actions.Children.Add(button);
+            }
+            scan.BorderBrush = _scanEdgeBrush;
+            DockPanel.SetDock(actions, Dock.Right);
+            heroDock.Children.Add(actions);
 
-            int cpuLoad = cpu.ContainsKey("loadPercent") ? GetInt(cpu, "loadPercent") : -1;
-            string cpuLoadBadge = cpuLoad >= 0 ? "Uso: " + cpuLoad + "%" : "Uso: N/D";
-            row1.Children.Add(CreateKvCard("3. Procesador (CPU)", cpuLoadBadge, new[,]
+            var heroLeft = new DockPanel();
+            var chassisTile = new Border
             {
-                { "Nombre Exacto", GetStr(cpu, "name") },
-                { "Arquitectura / Socket", GetStr(cpu, "architecture") + " • " + GetStr(cpu, "socket") },
-                { "Núcleos / Hilos", GetStr(cpu, "physicalCores") + " Físicos / " + GetStr(cpu, "logicalThreads") + " Hilos" },
-                { "Frecuencia Base / Actual", GetStr(cpu, "baseClockMhz") + " MHz / " + GetStr(cpu, "currentClockMhz") + " MHz" },
-                { "Caché L2 / Caché L3", FormatCpuCacheMb(GetStr(cpu, "l2CacheKb")) + " / " + FormatCpuCacheMb(GetStr(cpu, "l3CacheKb")) },
-                { "Virtualización", GetBool(cpu, "virtualizationEnabled") ? "Habilitada (SVM/VT-x)" : "Deshabilitada" }
-            }));
-
-            root.Children.Add(row1);
-
-            Border ramCard = CreateCardContainer();
-            ramCard.Margin = new Thickness(0, 0, 0, 14);
-            StackPanel ramStack = new StackPanel();
-            DockPanel ramHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
-            Border chanBadge = CreateBadge(GetStr(mem, "channelMode"), "low");
-            DockPanel.SetDock(chanBadge, Dock.Right);
-            ramHeader.Children.Add(chanBadge);
-            ramHeader.Children.Add(new TextBlock
-            {
-                Text = "4. Memoria RAM — Detalle General y por Slot Físico (" + GetStr(mem, "occupiedSlots") + " de " + GetStr(mem, "totalSlots") + " Slots Ocupados — Total: " + GetStr(mem, "totalGb") + " GB " + GetStr(mem, "memoryType") + " @ " + GetStr(mem, "speedMhz") + " MHz)",
-                Foreground = TextPrimary,
-                FontWeight = FontWeights.Bold,
-                FontSize = 14.5,
-                TextWrapping = TextWrapping.Wrap
-            });
-            ramStack.Children.Add(ramHeader);
-
-            AdaptiveCardGrid slotsGrid = new AdaptiveCardGrid { Columns = 2 };
-            var slots = ConvertToDictList(mem.ContainsKey("slots") ? mem["slots"] : null);
-            foreach (var s in slots)
-            {
-                bool occ = GetBool(s, "occupied");
-                int mv = GetInt(s, "voltageMv");
-                string mvText = occ ? (mv > 0 ? mv + " mV" : "Sin informar") : "—";
-                string title = GetStr(s, "slotName") + " (" + GetStr(s, "bankLabel") + ")";
-                string badge = occ ? (GetStr(s, "capacityGb") + " GB " + GetStr(s, "memType") + " @ " + GetStr(s, "speedMhz") + " MHz") : "SLOT VACÍO";
-                slotsGrid.Children.Add(CreateKvCard(title, badge, new[,]
+                Width = 46, Height = 46, CornerRadius = new CornerRadius(13), BorderThickness = new Thickness(1),
+                Background = BentoWellBrush(), Margin = new Thickness(0, 2, 14, 0), VerticalAlignment = VerticalAlignment.Top,
+                Child = new TextBlock
                 {
-                    { "Estado de Ranura", occ ? "Ocupado (Activo)" : "Vacío (Disponible para expansión)" },
-                    { "Marca / Fabricante", GetStr(s, "manufacturer") },
-                    { "Número de Parte (Part #)", GetStr(s, "partNumber") },
-                    { "Serial Individual Stick", GetStr(s, "serialNumber") },
-                    { "Voltaje Configurado", mvText }
-                }));
+                    Text = laptop ? "\uE7F8" : "\uE7F4",
+                    FontFamily = NavIconFont, FontSize = 21, Foreground = CyberCyanBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            chassisTile.SetResourceReference(Border.BorderBrushProperty, "MaterialEdge");
+            DockPanel.SetDock(chassisTile, Dock.Left);
+            heroLeft.Children.Add(chassisTile);
+
+            var identity = new StackPanel();
+            identity.Children.Add(new TextBlock
+            {
+                Text = "TU EQUIPO · AUDITORÍA WMI / SMBIOS · " + GetStr(_hardware, "scannedAt"),
+                Foreground = CyberCyanBrush, FontWeight = FontWeights.Bold, FontSize = 10.5, TextWrapping = TextWrapping.Wrap
+            });
+            var modelText = HardwareValue((GetStr(chassis, "manufacturer") + " " + GetStr(chassis, "model")).Trim(), 21);
+            modelText.FontWeight = FontWeights.Bold;
+            modelText.Margin = new Thickness(0, 2, 0, 0);
+            identity.Children.Add(modelText);
+
+            var metaLine = HardwareValue((laptop ? "Portátil" : "PC de escritorio") + "  •  " + windows + (buildNum.Length > 0 ? " · Build " + buildNum : "") + "  •  Encendido " + uptime, 12);
+            metaLine.Margin = new Thickness(0, 4, 0, 0);
+            identity.Children.Add(metaLine);
+
+            var pills = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+            string bootMode = GetStr(mb, "bootMode");
+            var sbPill = CreateBadge((sbActive ? "✓ " : "") + (bootMode.Length > 0 ? bootMode + " · " : "") + "Secure Boot " + (sbActive ? "Activo" : sbState.Length > 0 ? sbState : "n/d"), sbActive ? "low" : "medium");
+            sbPill.MaxWidth = 240; sbPill.Margin = new Thickness(0, 0, 6, 4);
+            pills.Children.Add(sbPill);
+
+            var certShort = certs.Split(':')[0];
+            var certPill = CreateBadge((certOk ? "✓ " : "") + "Certificados 2023: " + certShort, certOk ? "low" : "medium");
+            certPill.MaxWidth = 260; certPill.Margin = new Thickness(0, 0, 6, 4);
+            pills.Children.Add(certPill);
+
+            if (tpmText.Length > 0)
+            {
+                var tpmPill = CreateBadge((tpmOk ? "✓ " : "") + tpmText, tpmOk ? "low" : "medium");
+                tpmPill.MaxWidth = 220; tpmPill.Margin = new Thickness(0, 0, 6, 4);
+                pills.Children.Add(tpmPill);
             }
-            ramStack.Children.Add(slotsGrid);
-            ramCard.Child = ramStack;
-            root.Children.Add(ramCard);
 
-            AdaptiveCardGrid row3 = new AdaptiveCardGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 14) };
-
-            var d0 = storageList.Count > 0 ? storageList[0] : new Dictionary<string, object>();
-            row3.Children.Add(CreateKvCard("💿 5. Almacenamiento & S.M.A.R.T.", storageList.Count + " Unidad(es)", new[,]
+            string tweaks = _loadedModules.Contains("tweaks") ? _tweakStates.Values.Count(active => active) + " ajustes activos" : "Ajustes sin consultar";
+            string restore = _restorePointStatus == "deleted" ? "Punto eliminado" : _restorePointStatus == "ok" ? RestorePointSummary() : "Sin punto verificado";
+            var tweakPill = new Border
             {
-                { "Modelo Principal", GetStr(d0, "friendlyName") },
-                { "Interfaz / Partición", GetStr(d0, "busType") + " (" + GetStr(d0, "mediaType") + ") • " + GetStr(d0, "partitionStyle") },
-                { "Capacidad Total / Libre C:", GetStr(d0, "sizeGb") + " GB / " + GetStr(d0, "freeGb") + " GB Libres" },
-                { "Número de Serie Disco", GetStr(d0, "serialNumber") },
-                { "Estado de salud (Windows)", GetStr(d0, "healthStatus") },
-                { "Unidades Adicionales", storageList.Count > 1 ? GetStr(storageList[1], "friendlyName") + " (" + GetStr(storageList[1], "sizeGb") + " GB)" : "Ninguna" }
+                Background = BentoWellBrush(), BorderBrush = BorderSubtle, BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(0, 0, 6, 4),
+                Child = new TextBlock { Text = "Blackwall: " + tweaks, Foreground = TextSecondary, FontSize = 10.5, FontWeight = FontWeights.SemiBold }
+            };
+            pills.Children.Add(tweakPill);
+            var restorePill = new Border
+            {
+                Background = _restorePointStatus == "deleted" ? RiskHighBg : BentoWellBrush(),
+                BorderBrush = _restorePointStatus == "deleted" ? RiskHighText : _restorePointStatus == "ok" ? RiskLowText : BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(0, 0, 6, 4),
+                Child = new TextBlock { Text = restore, Foreground = _restorePointStatus == "deleted" ? RiskHighText : _restorePointStatus == "ok" ? RiskLowText : TextSecondary, FontSize = 10.5, FontWeight = FontWeights.SemiBold }
+            };
+            pills.Children.Add(restorePill);
+            identity.Children.Add(pills);
+            heroLeft.Children.Add(identity);
+            heroDock.Children.Add(heroLeft);
+            hero.Child = heroDock;
+            root.Children.Add(hero);
+
+            // ── Grilla Bento Principal 2×2 (CPU, GPU, RAM + Slots interactivos, Almacenamiento)
+            var main = new AdaptiveCardGrid { Columns = 2, MaxColumns = 2, Margin = new Thickness(0, 0, -14, 0) };
+            root.Children.Add(main);
+
+            // 1. CPU
+            int load = cpu.ContainsKey("loadPercent") ? GetInt(cpu, "loadPercent") : -1;
+            var processor = new StackPanel();
+            main.Children.Add(BentoCard("Procesador (CPU)", load >= 0 ? "Uso: " + load + "%" : "", processor));
+            var cpuTitle = HardwareValue(GetStr(cpu, "name"), 17);
+            cpuTitle.FontWeight = FontWeights.Bold;
+            cpuTitle.Margin = new Thickness(0, 4, 0, 0);
+            processor.Children.Add(cpuTitle);
+            var cpuSub = HardwareValue(GetStr(cpu, "architecture") + "  •  " + GetStr(cpu, "socket") + "  •  Virtualización " + (GetBool(cpu, "virtualizationEnabled") ? "habilitada" : "deshabilitada"), 12);
+            cpuSub.Margin = new Thickness(0, 3, 0, 8);
+            processor.Children.Add(cpuSub);
+            double curClk = GetDouble(cpu, "currentClockMhz");
+            double maxClk = GetDouble(cpu, "maxClockMhz");
+            if (maxClk <= 0) maxClk = curClk;
+            double clkFrac = maxClk > 0 ? Math.Min(1.0, Math.Max(0.18, curClk / maxClk)) : 0.65;
+            processor.Children.Add(BentoMeterBlock("Frecuencia actual / base", Unit(GetStr(cpu, "currentClockMhz"), "MHz") + (maxClk > 0 && Math.Abs(maxClk - curClk) > 1 ? " / " + maxClk.ToString("0") + " MHz" : ""), clkFrac, false));
+            var cpuChips = new UniformGrid { Columns = 3, Margin = new Thickness(0, 10, -8, 0) };
+            cpuChips.Children.Add(BentoStatChip("Núcleos / Hilos", GetStr(cpu, "physicalCores") + "F / " + GetStr(cpu, "logicalThreads") + "H"));
+            cpuChips.Children.Add(BentoStatChip("Caché L2 / L3", FormatCpuCacheMb(GetStr(cpu, "l2CacheKb")) + " / " + FormatCpuCacheMb(GetStr(cpu, "l3CacheKb"))));
+            cpuChips.Children.Add(BentoStatChip("Arquitectura", GetStr(cpu, "architecture")));
+            processor.Children.Add(cpuChips);
+
+            // 2. GPU y Pantalla
+            var graphics = new StackPanel();
+            var primaryGpu = gpuList.Count > 0 ? gpuList[0] : null;
+            main.Children.Add(BentoCard("Gráficos (GPU) y Pantalla", primaryGpu == null ? "Sin datos" : GetStr(primaryGpu, "kindLabel"), graphics));
+            if (primaryGpu != null)
+            {
+                var gpuTitle = HardwareValue(GetStr(primaryGpu, "name"), 17);
+                gpuTitle.FontWeight = FontWeights.Bold;
+                gpuTitle.Margin = new Thickness(0, 4, 0, 0);
+                graphics.Children.Add(gpuTitle);
+
+                string monitorStr = GetStr(primaryGpu, "resolution");
+                if (primaryGpu.ContainsKey("refreshRateHz") && primaryGpu["refreshRateHz"] is int)
+                    monitorStr += (monitorStr.Length > 0 ? " · " : "") + GetStr(primaryGpu, "refreshRateHz") + " Hz";
+                string secGpu = gpuList.Count > 1 ? "  •  Secundaria: " + GetStr(gpuList[1], "name") : "";
+                var gpuSub = HardwareValue((monitorStr.Length > 0 ? monitorStr : GetStr(primaryGpu, "vendor")) + secGpu, 12);
+                gpuSub.Margin = new Thickness(0, 3, 0, 8);
+                graphics.Children.Add(gpuSub);
+
+                double vramNum = GetDouble(primaryGpu, "vramGb");
+                string vramLabel = primaryGpu.ContainsKey("vramGb") && primaryGpu["vramGb"] is double ? vramNum.ToString("0.##") + " GB" : GetStr(primaryGpu, "vramGb");
+                string drvVer = GetStr(primaryGpu, "driverVersion");
+                string nvVer = GetStr(primaryGpu, "nvidiaDriver");
+                string drvShort = nvVer.Length > 0 ? "NVIDIA " + nvVer : drvVer;
+                string drvDate = GetStr(primaryGpu, "driverDate");
+                double vramFrac = vramNum > 0 ? Math.Min(1.0, Math.Max(0.22, vramNum / 16.0)) : 0.35;
+                graphics.Children.Add(BentoMeterBlock("VRAM y controlador activo", vramLabel + (drvShort.Length > 0 ? " · " + drvShort : ""), vramFrac, true));
+
+                var gpuChips = new UniformGrid { Columns = 3, Margin = new Thickness(0, 10, -8, 0) };
+                gpuChips.Children.Add(BentoStatChip("Memoria vídeo", vramLabel));
+                gpuChips.Children.Add(BentoStatChip("Driver (Fecha)", drvShort + (drvDate.Length > 0 ? " · " + drvDate : "")));
+                gpuChips.Children.Add(BentoStatChip("Monitor activo", monitorStr.Length > 0 ? monitorStr : "Sin datos"));
+                graphics.Children.Add(gpuChips);
+            }
+            else graphics.Children.Add(HardwareValue("No se detectaron adaptadores gráficos.", 12));
+
+            // 3. Memoria RAM y Mapa Interactivo de Ranuras DIMM
+            var memory = new StackPanel();
+            var modules = ConvertToDictList(mem.ContainsKey("slots") ? mem["slots"] : null);
+            int occCount = modules.Count(s => GetBool(s, "occupied"));
+            string slotBadge = GetStr(mem, "channelMode");
+            if (modules.Count > 0) slotBadge = (slotBadge.Length > 0 ? slotBadge + " · " : "") + occCount + "/" + modules.Count + " Slots";
+            main.Children.Add(BentoCard("Memoria RAM y Mapa de Ranuras", slotBadge, memory));
+
+            var capacities = modules.Where(slot => GetBool(slot, "occupied")).Select(slot => GetDouble(slot, "capacityGb")).ToArray();
+            double installed = capacities.Length > 0 && capacities.All(capacity => capacity > 0) ? capacities.Sum() : 0;
+            string totalRamStr = installed > 0 ? installed.ToString("0.##") : GetStr(mem, "totalGb");
+            var ramTitle = HardwareValue(totalRamStr + " GB " + GetStr(mem, "memoryType") + " @ " + Unit(GetStr(mem, "speedMhz"), "MHz"), 17);
+            ramTitle.FontWeight = FontWeights.Bold;
+            ramTitle.Margin = new Thickness(0, 4, 0, 8);
+            memory.Children.Add(ramTitle);
+
+            double usedMem = GetDouble(mem, "usedGb"), availMem = GetDouble(mem, "availableGb"), usagePct = GetDouble(mem, "usagePercent");
+            memory.Children.Add(BentoMeterBlock("En uso: " + usedMem.ToString("0.#") + " GB · Disponible: " + availMem.ToString("0.#") + " GB", usagePct.ToString("0") + "% en uso", usagePct / 100.0, false));
+
+            if (modules.Count > 0)
+            {
+                int slotCols = Math.Max(2, Math.Min(4, modules.Count));
+                var slotMap = new UniformGrid { Columns = slotCols, Margin = new Thickness(0, 10, -7, 8) };
+                var detailText = new TextBlock { Foreground = TextSecondary, FontSize = 11.2, TextWrapping = TextWrapping.Wrap };
+                var detailWell = new Border
+                {
+                    Background = BentoWellBrush(), BorderBrush = BorderSubtle, BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 7, 10, 7),
+                    Cursor = Cursors.Hand, ToolTip = "Clic para copiar el detalle de la ranura", Child = detailText
+                };
+                detailWell.MouseLeftButtonUp += (s, e) => CopyHardwareText(detailText.Text);
+
+                var slotBorders = new List<Border>();
+                Action<int> selectSlot = idx =>
+                {
+                    for (int k = 0; k < slotBorders.Count; k++)
+                    {
+                        bool isOcc = GetBool(modules[k], "occupied");
+                        slotBorders[k].BorderBrush = k == idx ? CyberCyanBrush : isOcc ? RiskLowText : BorderSubtle;
+                        slotBorders[k].Background = k == idx ? WinUtilRowSelectedBrush : BentoWellBrush();
+                    }
+                    var sel = modules[idx];
+                    bool selOcc = GetBool(sel, "occupied");
+                    if (!selOcc) detailText.Text = GetStr(sel, "slotName") + " · Ranura libre disponible para expansión.";
+                    else
+                    {
+                        double cap = GetDouble(sel, "capacityGb");
+                        int mv = GetInt(sel, "voltageMv");
+                        string capText = cap > 0 ? Unit(GetStr(sel, "capacityGb"), "GB") : "Capacidad n/d";
+                        string mfr = GetStr(sel, "manufacturer");
+                        string part = GetStr(sel, "partNumber").Trim();
+                        string bank = GetStr(sel, "bankLabel");
+                        detailText.Text = GetStr(sel, "slotName") + (bank.Length > 0 ? " (" + bank + ")" : "") + " · " + capText +
+                            (mfr.Length > 0 ? " · " + mfr : "") + (part.Length > 0 ? " " + part : "") +
+                            (mv > 0 ? " · " + mv + " mV" : "");
+                    }
+                };
+
+                int firstOcc = 0;
+                for (int idx = 0; idx < modules.Count; idx++)
+                {
+                    int copyIdx = idx;
+                    var slot = modules[idx];
+                    bool occupied = GetBool(slot, "occupied");
+                    if (occupied && firstOcc == 0 && !GetBool(modules[0], "occupied")) firstOcc = idx;
+                    string sName = GetBool(slot, "soldered") ? "Soldada" : GetStr(slot, "slotName");
+                    string capVal = !occupied ? "Libre" : GetDouble(slot, "capacityGb") > 0 ? Unit(GetStr(slot, "capacityGb"), "GB") : "Capacidad n/d";
+                    string spdVal = !occupied ? "Disponible" : (GetStr(slot, "memType").Length > 0 ? GetStr(slot, "memType") : GetStr(mem, "memoryType")) + " · " + Unit(GetStr(slot, "speedMhz"), "MHz");
+
+                    var sp = new StackPanel();
+                    var topRow = new DockPanel();
+                    var mark = new TextBlock { Text = occupied ? "✓" : "—", Foreground = occupied ? RiskLowText : TextSecondary, FontSize = 10, FontWeight = FontWeights.Bold };
+                    DockPanel.SetDock(mark, Dock.Right);
+                    topRow.Children.Add(mark);
+                    topRow.Children.Add(new TextBlock { Text = sName, Foreground = TextSecondary, FontSize = 10, FontWeight = FontWeights.Bold, TextTrimming = TextTrimming.CharacterEllipsis });
+                    sp.Children.Add(topRow);
+                    sp.Children.Add(new TextBlock { Text = capVal, Foreground = TextPrimary, FontSize = 12.5, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 2, 0, 0), Cursor = Cursors.Hand });
+                    sp.Children.Add(new TextBlock { Text = spdVal, Foreground = TextSecondary, FontSize = 10, TextTrimming = TextTrimming.CharacterEllipsis });
+
+                    var pill = new Border
+                    {
+                        Background = BentoWellBrush(), BorderBrush = occupied ? RiskLowText : BorderSubtle, BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(10), Padding = new Thickness(8, 7, 8, 7), Margin = new Thickness(0, 0, 7, 0),
+                        Opacity = occupied ? 1.0 : 0.68, Cursor = Cursors.Hand, ToolTip = "Clic para inspeccionar esta ranura", Child = sp
+                    };
+                    pill.MouseLeftButtonUp += (s, e) => selectSlot(copyIdx);
+                    slotBorders.Add(pill);
+                    slotMap.Children.Add(pill);
+                }
+                memory.Children.Add(slotMap);
+                memory.Children.Add(detailWell);
+                selectSlot(firstOcc);
+            }
+
+            // 4. Almacenamiento & S.M.A.R.T.
+            var disks = new StackPanel();
+            bool allHealthy = storageList.Count > 0 && storageList.All(d => GetStr(d, "healthStatus").IndexOf("Correct", StringComparison.OrdinalIgnoreCase) >= 0 || GetStr(d, "healthStatus").IndexOf("Healthy", StringComparison.OrdinalIgnoreCase) >= 0);
+            string diskBadge = (storageList.Count == 1 ? "1 unidad" : storageList.Count + " unidades") + (allHealthy ? " · Salud OK" : "");
+            main.Children.Add(BentoCard("Almacenamiento & S.M.A.R.T.", diskBadge, disks));
+
+            var volume = GetDict(_hardware, "systemVolume");
+            double volSize = GetDouble(volume, "sizeGb"), volFree = GetDouble(volume, "freeGb");
+            string volName = GetStr(volume, "name");
+            int diskIdx = 0;
+            foreach (var disk in storageList)
+            {
+                bool isFirst = diskIdx++ == 0;
+                double dSize = GetDouble(disk, "sizeGb"), dFree = GetDouble(disk, "freeGb");
+                bool showVol = isFirst && volSize > 0 && volume.ContainsKey("freeGb");
+                double usedFrac = showVol ? (1.0 - volFree / volSize) : (dSize > 0 && dFree > 0 ? 1.0 - dFree / dSize : 0.0);
+                string health = GetStr(disk, "healthStatus");
+                string dName = GetStr(disk, "friendlyName");
+                string dMeta = GetStr(disk, "busType") + " (" + GetStr(disk, "mediaType") + ")  •  " + GetStr(disk, "partitionStyle") + "  •  " +
+                    (showVol ? volFree.ToString("0.#") + " GB libres de " + volSize.ToString("0.#") + " GB" : Unit(GetStr(disk, "sizeGb"), "GB"));
+
+                var itemBody = new StackPanel();
+                var dTop = new DockPanel();
+                if (health.Length > 0)
+                {
+                    var hb = CreateBadge(health, health.IndexOf("Correct", StringComparison.OrdinalIgnoreCase) >= 0 || health.IndexOf("Healthy", StringComparison.OrdinalIgnoreCase) >= 0 ? "low" : "medium");
+                    DockPanel.SetDock(hb, Dock.Right);
+                    dTop.Children.Add(hb);
+                }
+                var nameWrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+                nameWrap.Children.Add(new TextBlock { Text = dName, Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 12.5, TextWrapping = TextWrapping.Wrap });
+                if (showVol && volName.Length > 0)
+                {
+                    nameWrap.Children.Add(new Border
+                    {
+                        Background = BgElevated, BorderBrush = BorderSubtle, BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(5), Padding = new Thickness(6, 1, 6, 1), Margin = new Thickness(6, 0, 0, 0),
+                        Child = new TextBlock { Text = "Sistema " + volName, Foreground = TextSecondary, FontSize = 10, FontWeight = FontWeights.SemiBold }
+                    });
+                }
+                dTop.Children.Add(nameWrap);
+                itemBody.Children.Add(dTop);
+                itemBody.Children.Add(new TextBlock { Text = dMeta, Foreground = TextSecondary, FontSize = 11.2, Margin = new Thickness(0, 3, 0, 6), TextWrapping = TextWrapping.Wrap });
+                if (usedFrac > 0) itemBody.Children.Add(HardwareMeter(usedFrac, !isFirst));
+
+                var diskWell = new Border
+                {
+                    Background = BentoWellBrush(), BorderBrush = BorderSubtle, BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(11), Padding = new Thickness(11, 9, 11, 9), Margin = new Thickness(0, 6, 0, 2),
+                    Cursor = Cursors.Hand, ToolTip = "Clic para copiar datos de esta unidad", Child = itemBody
+                };
+                string copyDisk = dName + " · " + dMeta + (health.Length > 0 ? " · Salud: " + health : "");
+                diskWell.MouseLeftButtonUp += (s, e) => CopyHardwareText(copyDisk);
+                disks.Children.Add(diskWell);
+            }
+            if (storageList.Count == 0 && volSize > 0 && volume.ContainsKey("freeGb"))
+            {
+                disks.Children.Add(BentoMeterBlock("Windows " + volName + " · " + volFree.ToString("0.#") + " GB libres de " + volSize.ToString("0.#") + " GB", ((1.0 - volFree / volSize) * 100.0).ToString("0") + "% usado", 1.0 - volFree / volSize, false));
+            }
+
+            // ── Tira Bento Inferior de 3 Columnas (Placa/UEFI, Batería/Energía, Windows/Red)
+            var strip = new AdaptiveCardGrid { Columns = 3, MaxColumns = 3, Margin = new Thickness(0, 0, -14, 0) };
+            root.Children.Add(strip);
+            strip.Children.Add(CreateKvCard("Placa Base, UEFI y Seguridad", GetStr(mb, "bootMode"), new[,]
+            {
+                { "Placa base", (GetStr(mb, "manufacturer") + " " + GetStr(mb, "product")).Trim() },
+                { "Versión BIOS", GetStr(mb, "biosVersion") + (GetStr(mb, "biosDate").Length > 0 ? " · " + GetStr(mb, "biosDate") : "") },
+                { "Secure Boot", sbState },
+                { "Certificados 2023", certs },
+                { "Módulo TPM", tpmText }
             }));
 
-            // The list is sorted dedicated-first, so this is the card games actually use.
-            var g0 = gpuList.Count > 0 ? gpuList[0] : new Dictionary<string, object>();
-            string others = string.Join(" · ", gpuList.Skip(1).Select(g => GetStr(g, "name") + " (" + GetStr(g, "kindLabel").ToLowerInvariant() + ")"));
-            string driver = GetStr(g0, "driverVersion") + (GetStr(g0, "nvidiaDriver").Length > 0 ? "  (NVIDIA " + GetStr(g0, "nvidiaDriver") + ")" : "");
-            row3.Children.Add(CreateKvCard("🎮 6. Gráficos (GPU) y Monitor", gpuList.Count == 0 ? "No detectada" : GetStr(g0, "vendor") + " · " + GetStr(g0, "kindLabel"), new[,]
+            bool battery = GetBool(bat, "present");
+            string batBadge = battery ? "Salud: " + GetStr(bat, "healthPercent") + "%" : (laptop ? "Portátil" : "Escritorio");
+            var batRows = battery
+                ? new[,]
+                {
+                    { "Plan de energía", GetStr(bat, "powerPlan") },
+                    { "Estado actual", GetStr(bat, "status") + " (" + GetStr(bat, "chargePercent") + "%)" },
+                    { "Capacidad (Act / Dis)", Unit(GetStr(bat, "fullChargedCapacityMwh"), "mWh") + " / " + Unit(GetStr(bat, "designedCapacityMwh"), "mWh") },
+                    { "Desgaste (Wear)", GetStr(bat, "wearLevelPercent") + "% desgastado" },
+                    { "Química", GetStr(bat, "chemistry") }
+                }
+                : new[,]
+                {
+                    { "Plan de energía", GetStr(bat, "powerPlan") },
+                    { "Alimentación", laptop ? "Batería sin datos" : "Alimentación de CA (Escritorio)" }
+                };
+            var batCard = (Border)CreateKvCard("Batería y Energía", batBadge, batRows);
+            if (battery)
             {
-                { "Modelo GPU", gpuList.Count == 0 ? "No detectada" : GetStr(g0, "name") },
-                { "Memoria de vídeo", g0.ContainsKey("vramGb") && g0["vramGb"] is double ? GetStr(g0, "vramGb") + " GB" : GetStr(g0, "vramGb") },
-                { "Driver", driver + " · " + GetStr(g0, "driverProvider") },
-                { "Fecha de driver", GetStr(g0, "driverDate") },
-                { "Pantalla", GetStr(g0, "resolution") + (g0.ContainsKey("refreshRateHz") && g0["refreshRateHz"] is int ? " · " + GetStr(g0, "refreshRateHz") + " Hz" : "") },
-                { "Otras GPU", others.Length > 0 ? others : "Ninguna" }
+                var batStack = batCard.Child as StackPanel;
+                if (batStack != null)
+                {
+                    var batMeter = HardwareMeter(GetDouble(bat, "chargePercent") / 100.0, true);
+                    batMeter.Margin = new Thickness(0, 8, 0, 0);
+                    batStack.Children.Add(batMeter);
+                }
+            }
+            strip.Children.Add(batCard);
+
+            var adapter = ConvertToDictList(osNet.ContainsKey("adapters") ? osNet["adapters"] : null).FirstOrDefault(n => GetStr(n, "status") == "Up");
+            strip.Children.Add(CreateKvCard("Windows y Adaptadores Red", GetStr(osNet, "displayVersion") + (buildNum.Length > 0 ? " · " + buildNum : ""), new[,]
+            {
+                { "Edición SO", windows },
+                { "Uptime / Instalación", uptime + (GetStr(osNet, "installDate").Length > 0 ? " · " + GetStr(osNet, "installDate") : "") },
+                { "Adaptador activo", adapter == null ? "Sin conexión" : GetStr(adapter, "name") },
+                { "Enlace", adapter == null ? "—" : GetStr(adapter, "linkSpeed") }
             }));
 
-            row3.Children.Add(CreateKvCard("🔋 7. Batería y Desgaste (Laptop)", "Salud: " + GetStr(bat, "healthPercent") + "%", new[,]
+            root.Children.Add(new TextBlock
             {
-                { "Estado de Energía", GetStr(bat, "status") + " (" + GetStr(bat, "chargePercent") + "%)" },
-                { "Capacidad de Diseño", GetStr(bat, "designedCapacityMwh") + " mWh" },
-                { "Carga Completa Actual", GetStr(bat, "fullChargedCapacityMwh") + " mWh" },
-                { "% de Desgaste (Wear Level)", GetStr(bat, "wearLevelPercent") + "% desgastado" },
-                { "% Vida Útil Restante", GetStr(bat, "healthPercent") + "%" },
-                { "Química / Tasa Descarga", GetStr(bat, "chemistry") + " • " + GetStr(bat, "dischargeRateMw") + " mW" }
-            }));
-
-            root.Children.Add(row3);
-
-            var adapters = ConvertToDictList(osNet.ContainsKey("adapters") ? osNet["adapters"] : null);
-            string netSummary = adapters.Count > 0
-                ? string.Join("  |  ", adapters.Select(a => GetStr(a, "name") + ": " + GetStr(a, "ipv4") + " (" + GetStr(a, "linkSpeed") + ", MAC " + GetStr(a, "macAddress") + ")"))
-                : "Sin adaptadores activos";
-
-            root.Children.Add(CreateKvCard("🌐 8. Sistema Operativo Windows y Adaptadores de Red", GetStr(osNet, "displayVersion") + " • Build " + GetStr(osNet, "buildNumber"), new[,]
-            {
-                { "Edición de Windows", GetStr(osNet, "caption") + " (" + GetStr(osNet, "displayVersion") + " - Build " + GetStr(osNet, "buildNumber") + ")" },
-                { "Fecha Instalación / Uptime", GetStr(osNet, "installDate") + "  •  Activo: " + GetStr(osNet, "uptime") },
-                { "Clave OEM / Licencia Parcial", GetStr(osNet, "partialProductKey") },
-                { "Adaptadores IP / MAC / Enlace", netSummary }
-            }));
-
+                Text = "Haz clic en cualquier tarjeta, ranura DIMM o fila para copiar su valor al portapapeles.",
+                Foreground = TextSecondary, FontSize = 11, Margin = new Thickness(4, 2, 0, 6)
+            });
             return root;
-        }
-
-        // --------------------------------------------------------------------
-        // MÓDULO B: OPTIMIZACIÓN Y DEBLOAT
-        // --------------------------------------------------------------------
-
-        private UIElement BuildDashboardSummary()
-        {
-            var card = CreateCardContainer();
-            card.Margin = new Thickness(0, 0, 0, 20);
-            var content = new StackPanel();
-            content.Children.Add(new TextBlock { Text = "TU EQUIPO · TU CONTROL", Foreground = CyberCyanBrush, FontSize = 11, FontWeight = FontWeights.SemiBold });
-            content.Children.Add(new TextBlock { Text = "Centro de control", Foreground = TextPrimary, FontSize = 30, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 8) });
-            content.Children.Add(new TextBlock { Text = _hardware == null ? "La auditoría está pendiente. Puedes explorar las herramientas mientras termina la lectura." : "Auditoría de hardware disponible · " + GetStr(_hardware, "scannedAt") + ". Captura puntual del equipo, sin telemetría continua.", Foreground = TextSecondary, TextWrapping = TextWrapping.Wrap, FontSize = 13 });
-            if (_hardware != null)
-            {
-            var metrics = new AdaptiveCardGrid { Margin = new Thickness(0, 20, 0, 8) };
-            metrics.Children.Add(CreateKvCard("Comprobación de ajustes", "CATÁLOGO", new[,] { { "Estados consultados", _loadedModules.Contains("tweaks") ? _tweakStates.Count + " de " + _tweaks.Count : "Pendiente de consulta" }, { "Criterio", "Detección del catálogo; no mide salud ni rendimiento" } }));
-            metrics.Children.Add(CreateKvCard("Hardware", "AUDITORÍA", new[,] { { "Procesador", _hardware == null ? "Pendiente" : GetStr(GetDict(_hardware, "cpu"), "name") }, { "Memoria instalada", _hardware == null ? "Pendiente" : GetStr(GetDict(_hardware, "memory"), "totalGb") + " GB" } }));
-            metrics.Children.Add(CreateKvCard("Recuperación", "WINDOWS", new[,] { { "Puntos consultados", _loadedModules.Contains("safety") ? _restorePoints.Count.ToString() : "Pendiente de consulta" }, { "Punto verificado", RestorePointSummary() } }));
-            content.Children.Add(metrics);
-            }
-            else content.Children.Add(new TextBlock { Text = "Datos de hardware: pendientes de lectura · Estados de ajustes y recuperación: consulta cada sección.", Foreground = TextSecondary, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 16) });
-            var shortcuts = new WrapPanel();
-            foreach (var destination in new[] { new[] { "winutil", "Revisar ajustes" }, new[] { "apps", "Software" }, new[] { "safety", "Restauración" }, new[] { "monitor", "Logs y tareas" } })
-            {
-                string tab = destination[0];
-                var button = CreateStyledButton(destination[1], tab == "winutil");
-                StyleDashboardButtonEdge(button);
-                button.Margin = new Thickness(0, 0, 8, 8);
-                button.Click += (s, e) => SwitchTab(tab);
-                shortcuts.Children.Add(button);
-            }
-            content.Children.Add(shortcuts);
-            card.Child = content;
-            return card;
         }
 
         private UIElement CreateSectionSearch(string value, Action<string> changed)
         {
-            var field = new TextBox { Text = value, Background = BgSurface, Foreground = TextPrimary, CaretBrush = TextPrimary, BorderBrush = BorderSubtle, Padding = new Thickness(14, 10, 14, 10), FontSize = 13, Margin = new Thickness(0, 0, 0, 12), ToolTip = "Filtrar esta sección por nombre o descripción" };
+            var field = new TextBox { Text = value, Background = Brushes.Transparent, Foreground = TextPrimary, CaretBrush = TextPrimary, BorderBrush = BorderSubtle, Padding = new Thickness(14, 10, 14, 10), FontSize = 13, BorderThickness = new Thickness(0), ToolTip = "Filtrar esta sección por nombre o descripción" };
             _sectionSearch = field;
             System.Windows.Automation.AutomationProperties.SetName(field, "Filtrar esta sección");
-            field.Margin = new Thickness(0);
-            field.BorderThickness = new Thickness(0);
-            field.Background = Brushes.Transparent;
             var container = new Grid();
             container.Children.Add(field);
             var hint = new TextBlock { Text = "Filtrar por nombre o descripción…", Foreground = TextSecondary, FontSize = 13, Margin = new Thickness(15, 0, 15, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Visibility = string.IsNullOrEmpty(value) ? Visibility.Visible : Visibility.Collapsed };
@@ -6347,18 +8444,42 @@ $inventory = @(
         private readonly Queue<KeyValuePair<Panel, UIElement>> _deferredCards = new Queue<KeyValuePair<Panel, UIElement>>();
         private int _deferredGeneration;
 
-        // ponytail: fixed budget of 4 cards (first row); the rest joins within the next frames. Measure the viewport if pop-in is visible on tall screens.
-        private void BeginProgressivePage() { _deferredCards.Clear(); _deferredGeneration++; _pageCardBudget = 4; }
-
         private void FlushDeferredCards(int generation)
         {
             if (generation != _deferredGeneration) return; // a newer page replaced this one
-            for (int i = 0; i < 4 && _deferredCards.Count > 0; i++) // ~10 ms per idle frame
+            for (int i = 0; i < 24 && _deferredCards.Count > 0; i++)
             {
                 var pending = _deferredCards.Dequeue();
                 pending.Key.Children.Add(pending.Value);
             }
             if (_deferredCards.Count > 0) Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => FlushDeferredCards(generation)));
+        }
+
+        private static string SearchableFieldText(Dictionary<string, object> item, string field)
+        {
+            object raw;
+            if (!item.TryGetValue(field, out raw) || raw == null) return "";
+            if (raw is string) return (string)raw;
+            if (raw is IEnumerable)
+            {
+                var parts = new List<string>();
+                foreach (object elem in (IEnumerable)raw)
+                {
+                    var dict = elem as Dictionary<string, object>;
+                    if (dict != null)
+                    {
+                        parts.Add(DictStr(dict, "label"));
+                        parts.Add(DictStr(dict, "detail"));
+                        parts.Add(DictStr(dict, "id"));
+                    }
+                    else if (elem != null)
+                    {
+                        parts.Add(Convert.ToString(elem));
+                    }
+                }
+                return string.Join(" ", parts.Where(s => !string.IsNullOrEmpty(s)));
+            }
+            return Convert.ToString(raw);
         }
 
         // Filter existing controls so keyboard composition, focus and action handlers survive each keystroke.
@@ -6371,7 +8492,7 @@ $inventory = @(
                 // The first screenful is laid out in the click's frame; the rest joins on the next idle frames.
                 if (_pageCardBudget-- > 0) panel.Children.Add(card);
                 else _deferredCards.Enqueue(new KeyValuePair<Panel, UIElement>(panel, card));
-                entries.Add(new KeyValuePair<UIElement, string>(card, string.Join(" ", fields.Select(field => GetStr(item, field)))));
+                entries.Add(new KeyValuePair<UIElement, string>(card, string.Join(" ", fields.Select(field => SearchableFieldText(item, field)))));
             }
             return query =>
             {
@@ -6415,24 +8536,127 @@ $inventory = @(
         private readonly HashSet<string> _profileSelection = new HashSet<string>();
         private string _profileSelectionName;
         private HashSet<string> _tweakPartial = new HashSet<string>();
+        private readonly Dictionary<string, CheckBox> _winutilCheckboxes = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Button> _winutilProfileButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+        private Button _winutilAppxBtn;
+        private Button _winutilApplySelectedBtn;
+        private Button _winutilRevertSelectedBtn;
+        private Border _winutilLeftovers;
+        private TextBlock _winutilSelectionSummary;
 
-        // Choosing a profile only marks the cards it would change; nothing runs until «Revisar y aplicar».
+        internal static readonly HashSet<string> ExplorerShellTweaks = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "debloat_win11_classic_context_menu",
+            "winutil_folder_discovery",
+            "winutil_home_gallery",
+            "winutil_end_task",
+            "winutil_widgets",
+            "winutil_notifications",
+            "winutil_visual_effects"
+        };
+
+        private void SyncWinUtilSelectionVisuals()
+        {
+            foreach (var kv in _winutilProfileButtons)
+            {
+                bool active = string.Equals(_profileSelectionName, kv.Key, StringComparison.OrdinalIgnoreCase);
+                kv.Value.Foreground = active ? SilverButtonText : TextPrimary;
+                kv.Value.SetResourceReference(Control.BackgroundProperty, active ? "MaterialSilver" : "MaterialButtonSurface");
+            }
+            if (_winutilAppxBtn != null)
+            {
+                bool appxActive = _profileSelection.Contains("winutil_remove_microsoft_apps");
+                _winutilAppxBtn.Foreground = appxActive ? SilverButtonText : TextPrimary;
+                _winutilAppxBtn.SetResourceReference(Control.BackgroundProperty, appxActive ? "MaterialSilver" : "MaterialButtonSurface");
+            }
+            foreach (var id in _winutilCheckboxes.Keys.ToList())
+            {
+                Action<bool> updater;
+                if (_tweakCardUpdaters.TryGetValue(id, out updater) && updater != null)
+                    updater(_tweakStates.ContainsKey(id) && _tweakStates[id]);
+            }
+            UpdateWinUtilActionBar();
+        }
+
+        // Choosing a profile only marks the cards it would change; nothing runs until «Aplicar seleccionados».
         internal void SelectProfile(string name)
         {
             _profileSelection.Clear();
             _profileSelectionName = _profileSelectionName == name ? null : name;
             if (_profileSelectionName != null) foreach (var t in ProfileTweaks(name).Where(t => !IsTweakOn(t))) _profileSelection.Add(GetStr(t, "id"));
-            RenderCurrentTab();
+            SyncWinUtilSelectionVisuals();
         }
 
-        private async Task ApplySelectedProfileAsync()
+        internal void ClearWinUtilSelection()
         {
-            string name = _profileSelectionName;
-            if (name == null) return;
-            await ApplyProfileAsync("Perfil " + name, ProfileTweaks(name));
             _profileSelection.Clear();
             _profileSelectionName = null;
-            RenderCurrentTab();
+            SyncWinUtilSelectionVisuals();
+        }
+
+        internal void SelectActiveWinUtilTweaks()
+        {
+            _profileSelection.Clear();
+            _profileSelectionName = null;
+            foreach (var t in _tweaks.Where(t => GetStr(t, "section") == "winutil" && !IsPreference(t) && !IsFrozen(t) && IsTweakOn(t)))
+                _profileSelection.Add(GetStr(t, "id"));
+            SyncWinUtilSelectionVisuals();
+        }
+
+        internal void ToggleAppXRemovalSelection()
+        {
+            const string appxId = "winutil_remove_microsoft_apps";
+            _profileSelectionName = null;
+            if (!_profileSelection.Remove(appxId)) _profileSelection.Add(appxId);
+            SyncWinUtilSelectionVisuals();
+        }
+
+        internal async Task ApplySelectedTweaksAsync()
+        {
+            var chosen = _tweaks.Where(t => GetStr(t, "section") == "winutil" && !IsPreference(t) && !IsFrozen(t) && TweakAvailable(t)
+                && _profileSelection.Contains(GetStr(t, "id")) && !IsTweakOn(t)).ToList();
+            if (chosen.Count == 0)
+            {
+                SetStatus("No hay ajustes pendientes seleccionados para aplicar", "WinUtil");
+                return;
+            }
+            string label = _profileSelectionName != null ? "Perfil " + _profileSelectionName : "Selección WinUtil";
+            await ApplyProfileAsync(label, chosen);
+            foreach (var t in chosen)
+            {
+                string id = GetStr(t, "id");
+                if (IsTweakOn(t)) _profileSelection.Remove(id);
+            }
+            if (_profileSelection.Count == 0) _profileSelectionName = null;
+            SyncWinUtilSelectionVisuals();
+        }
+
+        internal async Task RevertSelectedTweaksAsync()
+        {
+            if (!TryBeginSystemChange("Revertir selección WinUtil")) return;
+            try
+            {
+                if (_hardware == null || !_loadedModules.Contains("tweaks")) await RefreshTweaksStateNativeAsync();
+                var activeSelected = _tweaks.Where(t => GetStr(t, "section") == "winutil" && !IsPreference(t)
+                    && _profileSelection.Contains(GetStr(t, "id")) && IsTweakOn(t)).ToList();
+                if (activeSelected.Count == 0)
+                {
+                    SetStatus("No hay ajustes activos seleccionados para revertir", "WinUtil");
+                    return;
+                }
+                int withoutJournal = activeSelected.Count(t => !_changes.Any(c => GetStr(c, "id") == GetStr(t, "id")));
+                if (!_confirmBatchRevert(activeSelected, withoutJournal)) return;
+                await RevertTweakBatchAsync(activeSelected, "Revertir selección WinUtil");
+                await RefreshTweaksAfterChangeAsync();
+                foreach (var t in activeSelected)
+                {
+                    string id = GetStr(t, "id");
+                    if (!IsTweakOn(t)) _profileSelection.Remove(id);
+                }
+                if (_profileSelection.Count == 0) _profileSelectionName = null;
+                SyncWinUtilSelectionVisuals();
+            }
+            finally { EndSystemChange(); }
         }
 
         private async Task ApplyProfileAsync(string label, List<Dictionary<string, object>> tweaks)
@@ -6445,7 +8669,7 @@ $inventory = @(
                 var chosen = await _confirmApply(label, tweaks);
                 if (chosen == null) return;
                 await ApplyTweakBatchAsync(chosen, label);
-                await RefreshTweaksStateNativeAsync();
+                await RefreshTweaksAfterChangeAsync();
             }
             finally { EndSystemChange(); }
         }
@@ -6454,21 +8678,121 @@ $inventory = @(
         private async Task ApplyTweakBatchAsync(List<Dictionary<string, object>> batch, string label)
         {
             var failed = new List<string>();
+            bool restartExplorer = false;
             var activity = BeginOperation(label, "Optimización", batch.Count);
             foreach (var t in batch)
             {
                 StepOperation(activity, GetStr(t, "shortTitle"), true, false);
-                try { await ExecuteTweakAsync(t, true); }
+                string id = GetStr(t, "id");
+                try
+                {
+                    await _executeTweakAction(t, true);
+                    if (ExplorerShellTweaks.Contains(id)) restartExplorer = true;
+                }
                 catch (Exception ex)
                 {
-                    _tweakActionErrors[GetStr(t, "id")] = ex.Message;
+                    _tweakActionErrors[id] = ex.Message;
                     failed.Add(GetStr(t, "shortTitle"));
                     AppendLog(GetStr(t, "shortTitle") + ": " + ex.Message, "ERROR");
                 }
             }
+            if (restartExplorer)
+            {
+                try
+                {
+                    await _restartExplorer();
+                    AppendLog("Se reinició el Explorador de Windows para aplicar los cambios visuales al instante.", "info", "Optimización");
+                }
+                catch (Exception ex) { AppendLog("No se pudo reiniciar el Explorador: " + ex.Message, "warn", "Optimización"); }
+            }
             CompleteOperation(activity, failed.Count == 0, label + ": " + (batch.Count - failed.Count) + " de " + batch.Count + " aplicadas" + (failed.Count > 0 ? " · fallaron " + string.Join(", ", failed) : ""));
             if (failed.Count > 0) SetStatus(label + ": " + failed.Count + " no se aplicaron (" + string.Join(", ", failed) + ")", "Consulta la consola");
             else SetStatus("● " + label + ": " + batch.Count + " aplicadas", "Completado");
+        }
+
+        private async Task RevertTweakBatchAsync(List<Dictionary<string, object>> batch, string label)
+        {
+            var failed = new List<string>();
+            int reverted = 0;
+            bool restartExplorer = false;
+            var activity = BeginOperation(label, "Optimización", batch.Count);
+            foreach (var t in batch)
+            {
+                StepOperation(activity, GetStr(t, "shortTitle"), true, false);
+                string id = GetStr(t, "id");
+                // A second undo after consuming the journal would write the catalog defaults.
+                if (!IsTweakOn(t)) continue;
+                try
+                {
+                    if (_sessionAccount != null && TouchesUserHive(t)) throw new InvalidOperationException("Blackwall se abrió con otra cuenta.");
+                    await _executeTweakAction(t, false);
+                    reverted++;
+                    if (ExplorerShellTweaks.Contains(id)) restartExplorer = true;
+                }
+                catch (Exception ex)
+                {
+                    _tweakActionErrors[id] = ex.Message;
+                    failed.Add(GetStr(t, "shortTitle"));
+                    AppendLog(GetStr(t, "shortTitle") + ": " + ex.Message, "ERROR");
+                }
+            }
+            if (restartExplorer)
+            {
+                try
+                {
+                    await _restartExplorer();
+                    AppendLog("Se reinició el Explorador de Windows tras revertir los cambios de interfaz.", "info", "Optimización");
+                }
+                catch (Exception ex) { AppendLog("No se pudo reiniciar el Explorador: " + ex.Message, "warn", "Optimización"); }
+            }
+            CompleteOperation(activity, failed.Count == 0, label + ": " + reverted + " de " + batch.Count + " revertidas" + (failed.Count > 0 ? " · fallaron " + string.Join(", ", failed) : ""));
+            if (failed.Count > 0) SetStatus(label + ": " + failed.Count + " no se revertieron (" + string.Join(", ", failed) + ")", "Consulta la consola");
+            else SetStatus("● " + label + ": " + reverted + " revertidas", "Completado");
+        }
+
+        private bool ConfirmBatchRevert(List<Dictionary<string, object>> tweaks, int withoutJournal)
+        {
+            StackPanel body;
+            WrapPanel actions;
+            Window dialog = CreateAppDialog("Revertir " + tweaks.Count + (tweaks.Count == 1 ? " ajuste seleccionado" : " ajustes seleccionados"), 560, out body, out actions);
+            body.Children.Add(DialogText("Se restaurarán los valores previos de los ajustes seleccionados:", TextPrimary, 12.5));
+            var list = new StackPanel();
+            foreach (var t in tweaks)
+                list.Children.Add(new TextBlock { Text = "• " + TweakName(t), Foreground = TextSecondary, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 1, 0, 1) });
+            body.Children.Add(new ScrollViewer { Content = list, MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 10) });
+            if (withoutJournal > 0)
+                body.Children.Add(DialogText(withoutJournal + (withoutJournal == 1 ? " ajuste no tiene valores previos guardados" : " ajustes no tienen valores previos guardados") + "; para esos se escribirán los valores del catálogo (y se guardará el estado actual en el registro de cambios).", RiskMedText, 12));
+            bool confirmed = false;
+            AddDialogButton(actions, "Cancelar", false).Click += (s, e) => dialog.Close();
+            AddDialogButton(actions, "Revertir seleccionados", true).Click += (s, e) => { confirmed = true; dialog.Close(); };
+            ShowAppDialog(dialog);
+            return confirmed;
+        }
+
+        private void UpdateWinUtilActionBar()
+        {
+            var winutilTweaks = _tweaks.Where(t => GetStr(t, "section") == "winutil" && !IsPreference(t)).ToList();
+            int toApply = winutilTweaks.Count(t => !IsFrozen(t) && TweakAvailable(t) && _profileSelection.Contains(GetStr(t, "id")) && !IsTweakOn(t));
+            int toRevert = winutilTweaks.Count(t => _profileSelection.Contains(GetStr(t, "id")) && IsTweakOn(t));
+            if (_winutilApplySelectedBtn != null)
+            {
+                _winutilApplySelectedBtn.Content = "Aplicar seleccionados (" + toApply + ")";
+                _winutilApplySelectedBtn.IsEnabled = toApply > 0;
+            }
+            if (_winutilRevertSelectedBtn != null)
+            {
+                _winutilRevertSelectedBtn.Content = "Revertir seleccionados (" + toRevert + ")";
+                _winutilRevertSelectedBtn.IsEnabled = toRevert > 0;
+            }
+            if (_winutilSelectionSummary != null)
+            {
+                if (_profileSelectionName != null)
+                    _winutilSelectionSummary.Text = "Selección «" + _profileSelectionName + "» · " + (toApply == 0 && toRevert == 0 ? "Todo ya aplicado" : toApply + " para aplicar" + (toRevert > 0 ? " · " + toRevert + " para revertir" : ""));
+                else if (toApply == 0 && toRevert == 0)
+                    _winutilSelectionSummary.Text = "Marca ajustes con las casillas o usa una selección rápida arriba.";
+                else
+                    _winutilSelectionSummary.Text = toApply + " por aplicar" + (toRevert > 0 ? " · " + toRevert + " activos por revertir" : "");
+            }
         }
 
         private bool _tweakDevicePickerOpen;
@@ -6497,7 +8821,6 @@ $inventory = @(
         {
             // Until the PC is identified nothing is "not for this PC": it is just not known yet.
             var hidden = _hardware == null ? new List<Dictionary<string, object>>() : section.Where(t => !GetBool(t, "retired") && !TweakAvailable(t) && !IsTweakOn(t)).ToList();
-            var leftovers = showLeftovers ? section.Where(t => !IsPreference(t) && !TweakAvailable(t) && IsTweakOn(t)).ToList() : new List<Dictionary<string, object>>();
             Border head = CreateCardContainer();
             head.Margin = new Thickness(0, 0, 0, 14);
             head.Padding = new Thickness(20, 16, 20, 16);
@@ -6540,7 +8863,23 @@ $inventory = @(
             }
             headStack.Children.Add(headActions);
             if (reasons != null) headStack.Children.Add(reasons);
-            if (leftovers.Count > 0)
+            if (showLeftovers)
+            {
+                _winutilLeftovers = new Border { Background = RiskHighBg, CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 12, 0, 0) };
+                headStack.Children.Add(_winutilLeftovers);
+                UpdateWinUtilLeftovers();
+            }
+            head.Child = headStack;
+            return head;
+        }
+
+        private void UpdateWinUtilLeftovers()
+        {
+            if (_winutilLeftovers == null) return;
+            var leftovers = _tweaks.Where(t => GetStr(t, "section") == "winutil" && IsActiveLeftover(t)).ToList();
+            _winutilLeftovers.Visibility = leftovers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (leftovers.Count == 0) _winutilLeftovers.Child = null;
+            else
             {
                 // Typically changes from an older version or another tool that this PC should not have.
                 var banner = new DockPanel();
@@ -6550,10 +8889,8 @@ $inventory = @(
                 DockPanel.SetDock(revertLeftovers, Dock.Right);
                 banner.Children.Add(revertLeftovers);
                 banner.Children.Add(new TextBlock { Text = "⚠ " + leftovers.Count + (leftovers.Count == 1 ? " ajuste aplicado no corresponde" : " ajustes aplicados no corresponden") + " a este equipo: " + string.Join(", ", leftovers.Select(TweakName)) + ".", Foreground = RiskHighText, FontSize = 12.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center });
-                headStack.Children.Add(new Border { Background = RiskHighBg, CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Child = banner, Margin = new Thickness(0, 12, 0, 0) });
+                _winutilLeftovers.Child = banner;
             }
-            head.Child = headStack;
-            return head;
         }
 
         // Opens or closes a panel where it is: height and opacity glide, nothing else on the page moves or rebuilds.
@@ -6563,17 +8900,16 @@ $inventory = @(
             panel.BeginAnimation(UIElement.OpacityProperty, null);
             panel.Height = double.NaN;
             if (!MotionAllowed) { panel.Visibility = open ? Visibility.Visible : Visibility.Collapsed; return; }
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             if (open)
             {
                 panel.Visibility = Visibility.Visible;
                 panel.Measure(new Size(Math.Max(200, ((FrameworkElement)panel.Parent).ActualWidth), double.PositiveInfinity));
-                panel.BeginAnimation(FrameworkElement.HeightProperty, new DoubleAnimation(0, panel.DesiredSize.Height, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+                panel.BeginAnimation(FrameworkElement.HeightProperty, new DoubleAnimation(0, panel.DesiredSize.Height, TimeSpan.FromMilliseconds(240)) { EasingFunction = PageEase, FillBehavior = FillBehavior.Stop });
                 panel.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(240)) { FillBehavior = FillBehavior.Stop });
             }
             else
             {
-                var close = new DoubleAnimation(panel.ActualHeight, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease, FillBehavior = FillBehavior.Stop };
+                var close = new DoubleAnimation(panel.ActualHeight, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = PageEase, FillBehavior = FillBehavior.Stop };
                 close.Completed += (s, e) => { if (!_tweakDevicePickerOpen) panel.Visibility = Visibility.Collapsed; };
                 panel.BeginAnimation(FrameworkElement.HeightProperty, close);
                 panel.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(200)) { FillBehavior = FillBehavior.Stop });
@@ -6585,7 +8921,7 @@ $inventory = @(
             return GetStr(t, "shortTitle").Length > 0 ? GetStr(t, "shortTitle") : GetStr(t, "title");
         }
 
-        // One titled group of cards that the section search can filter.
+        // One titled group of cards that the section search can filter (used by Ceito).
         private void AddTweakGroup(StackPanel target, List<Func<string, int>> filters, string title, string detail, Brush accent, List<Dictionary<string, object>> list)
         {
             if (list.Count == 0) return;
@@ -6600,32 +8936,251 @@ $inventory = @(
             name.Children.Add(new TextBlock { Text = "  " + detail, Foreground = TextSecondary, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
             line.Children.Add(name);
             group.Children.Add(new Border { BorderBrush = BorderSubtle, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(0, 4, 0, 10), Margin = new Thickness(0, 0, 0, 12), Child = line });
-            var grid = new AdaptiveCardGrid { Columns = 2 };
+            var grid = new AdaptiveCardGrid { Columns = 2, MaxColumns = 2 };
             var filter = CreateCardFilter(grid, list, BuildTweakCard, "title", "shortTitle", "description");
             group.Children.Add(grid);
             target.Children.Add(group);
             filters.Add(q => { int c = filter(q); group.Visibility = c == 0 ? Visibility.Collapsed : Visibility.Visible; count.Text = c.ToString(); return c; });
         }
 
-        // Search card + groups; returns the panel the groups go into.
-        private StackPanel AddSearchableGroups(StackPanel root, Action<StackPanel, List<Func<string, int>>> fill)
+        private void AddSearchableGroups(StackPanel root, StackPanel searchHost, Action<StackPanel, List<Func<string, int>>> fill)
         {
             var filters = new List<Func<string, int>>();
             var groups = new StackPanel();
             fill(groups, filters);
-            var empty = _hardware == null ? CreateBanner("Identificando el equipo…", "Blackwall muestra solo los ajustes que corresponden a tu hardware y versión de Windows.") : CreateBanner("Sin resultados", "Prueba con otro texto.");
+            var empty = CreateBanner("Sin resultados", "Prueba con otro texto.");
             groups.Children.Add(empty);
-            Action<string> applyFilter = query => { int c = 0; foreach (var filter in filters) c += filter(query); empty.Visibility = c == 0 ? Visibility.Visible : Visibility.Collapsed; };
-            var searchCard = CreateCardContainer();
-            searchCard.Margin = new Thickness(0, 0, 0, 14);
-            var searchBody = new StackPanel();
-            searchBody.Children.Add(new TextBlock { Text = "Buscar ajustes", Foreground = TextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
-            searchBody.Children.Add(CreateSectionSearch(_tweakSearchText, value => { _tweakSearchText = value; applyFilter(value); }));
-            searchCard.Child = searchBody;
-            root.Children.Add(searchCard);
+            Action<string> applyFilter = query => { int c = 0; foreach (var filter in filters) c += filter(query); empty.Visibility = c == 0 && _hardware != null ? Visibility.Visible : Visibility.Collapsed; };
+            var search = (FrameworkElement)CreateSectionSearch(_tweakSearchText, value => { _tweakSearchText = value; applyFilter(value); });
+            search.Margin = new Thickness(0, 8, 0, 0);
+            searchHost.Children.Add(search);
             applyFilter(_tweakSearchText);
             root.Children.Add(groups);
-            return groups;
+        }
+
+        private static readonly SolidColorBrush WinUtilRowHoverBrush = CreateFrozenAlphaBrush(14, 255, 255, 255);
+        private static readonly SolidColorBrush WinUtilRowSelectedBrush = CreateFrozenAlphaBrush(30, 143, 24, 40);
+        private static SolidColorBrush CreateFrozenAlphaBrush(byte a, byte r, byte g, byte b)
+        {
+            var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+            brush.Freeze();
+            return brush;
+        }
+
+        // Compact Chris Titus-style checklist card for WinUtil's 3-column layout.
+        private void AddWinUtilChecklistGroup(StackPanel target, List<Func<string, int>> filters, string title, string detail, Brush accent, List<Dictionary<string, object>> list)
+        {
+            if (list.Count == 0) return;
+            Border card = CreateCardContainer();
+            card.Uid = "winutil-group-card";
+            card.Padding = new Thickness(14, 12, 14, 12);
+            card.Margin = new Thickness(0, 0, 0, 12);
+            var body = new StackPanel();
+
+            var hdr = new DockPanel();
+            var count = new TextBlock { Foreground = TextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(count, Dock.Right);
+            hdr.Children.Add(count);
+            var nameStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            nameStack.Children.Add(new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, Fill = accent, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
+            nameStack.Children.Add(new TextBlock { Text = title, Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center });
+            if (!string.IsNullOrWhiteSpace(detail))
+                nameStack.Children.Add(new TextBlock { Text = " · " + detail, Foreground = TextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+            hdr.Children.Add(nameStack);
+            body.Children.Add(new Border { BorderBrush = BorderSubtle, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(0, 0, 0, 7), Margin = new Thickness(0, 0, 0, 6), Child = hdr });
+
+            var rowsPanel = new StackPanel();
+            var entries = new List<KeyValuePair<UIElement, string>>();
+            foreach (var t in list)
+            {
+                UIElement row = BuildWinUtilRow(t);
+                if (_pageCardBudget-- > 0) rowsPanel.Children.Add(row);
+                else _deferredCards.Enqueue(new KeyValuePair<Panel, UIElement>(rowsPanel, row));
+                string searchable = string.Join(" ", new[] { GetStr(t, "title"), GetStr(t, "shortTitle"), GetStr(t, "description"), GetStr(t, "summary") });
+                entries.Add(new KeyValuePair<UIElement, string>(row, searchable));
+            }
+            body.Children.Add(rowsPanel);
+            card.Child = body;
+            target.Children.Add(card);
+
+            filters.Add(q =>
+            {
+                int visible = FilterWinUtilRows(entries, q);
+                card.Visibility = visible == 0 ? Visibility.Collapsed : Visibility.Visible;
+                count.Text = visible.ToString();
+                return visible;
+            });
+        }
+
+        private static int FilterWinUtilRows(IEnumerable<KeyValuePair<UIElement, string>> entries, string query)
+        {
+            int visible = 0;
+            foreach (var entry in entries)
+            {
+                bool show = string.IsNullOrEmpty(query) || entry.Value.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                entry.Key.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                if (show) visible++;
+            }
+            return visible;
+        }
+
+        private UIElement BuildWinUtilRow(Dictionary<string, object> t)
+        {
+            string id = GetStr(t, "id");
+            string shortTitle = TweakName(t);
+            string fullTitle = GetStr(t, "title");
+            string desc = GetStr(t, "description");
+            if (string.IsNullOrWhiteSpace(desc)) desc = GetStr(t, "summary");
+            string warning = TweakWarning(t);
+            bool frozen = IsFrozen(t);
+            bool isApplied = _tweakStates.ContainsKey(id) && _tweakStates[id];
+            bool isPartial = _tweakPartial.Contains(id);
+            bool isMarked = _profileSelection.Contains(id);
+
+            Border row = new Border
+            {
+                Uid = "motion-card",
+                Tag = id,
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                BorderBrush = Brushes.Transparent,
+                Background = isMarked ? WinUtilRowSelectedBrush : Brushes.Transparent,
+                Padding = new Thickness(6, 5, 6, 5),
+                Margin = new Thickness(0, 1, 0, 1),
+                Cursor = Cursors.Hand
+            };
+
+            // Lazy hover description (built on first 1.2s hover to avoid allocating ~100 tooltip nodes on tab open).
+            row.ToolTip = fullTitle;
+            ToolTipService.SetInitialShowDelay(row, 1200);
+            ToolTipService.SetShowDuration(row, 15000);
+            ToolTipService.SetBetweenShowDelay(row, 400);
+            bool tipBuilt = false;
+            row.ToolTipOpening += (s, e) =>
+            {
+                if (tipBuilt) return;
+                tipBuilt = true;
+                StackPanel tipPanel = new StackPanel { MaxWidth = 336 };
+                tipPanel.Children.Add(new TextBlock { Text = fullTitle, FontWeight = FontWeights.SemiBold, FontSize = 12.5, TextWrapping = TextWrapping.Wrap });
+                if (!string.IsNullOrWhiteSpace(desc))
+                    tipPanel.Children.Add(new TextBlock { Text = desc, Foreground = TextSecondary, FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap });
+                if (!string.IsNullOrWhiteSpace(warning))
+                    tipPanel.Children.Add(new TextBlock { Text = "▲ " + warning, Foreground = RiskMedText, FontSize = 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap });
+                row.ToolTip = tipPanel;
+            };
+
+            DockPanel dock = new DockPanel();
+
+            CheckBox selectChk = new CheckBox
+            {
+                IsChecked = isMarked,
+                IsEnabled = !frozen && (_sessionAccount == null || !TouchesUserHive(t)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0),
+                Cursor = Cursors.Hand
+            };
+            System.Windows.Automation.AutomationProperties.SetName(selectChk, "Seleccionar " + shortTitle);
+            _winutilCheckboxes[id] = selectChk;
+            DockPanel.SetDock(selectChk, Dock.Left);
+            dock.Children.Add(selectChk);
+
+            TextBlock badgeText = new TextBlock
+            {
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold
+            };
+            Border statusPill = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = badgeText
+            };
+            DockPanel.SetDock(statusPill, Dock.Right);
+            dock.Children.Add(statusPill);
+
+            TextBlock label = new TextBlock
+            {
+                Text = shortTitle,
+                Foreground = TextPrimary,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            dock.Children.Add(label);
+            row.Child = dock;
+
+            Action<bool> updateRowUi = appliedNow =>
+            {
+                bool partialNow = _tweakPartial.Contains(id);
+                bool markedNow = _profileSelection.Contains(id);
+                selectChk.IsChecked = markedNow;
+                row.Background = markedNow ? WinUtilRowSelectedBrush : Brushes.Transparent;
+                row.BorderBrush = markedNow ? AccentBrush : Brushes.Transparent;
+                if (appliedNow && !partialNow)
+                {
+                    statusPill.Visibility = Visibility.Visible;
+                    statusPill.Background = RiskLowBg;
+                    statusPill.BorderBrush = RiskLowText;
+                    badgeText.Foreground = RiskLowText;
+                    badgeText.Text = "Activo";
+                }
+                else if (partialNow)
+                {
+                    statusPill.Visibility = Visibility.Visible;
+                    statusPill.Background = RiskMedBg;
+                    statusPill.BorderBrush = RiskMedText;
+                    badgeText.Foreground = RiskMedText;
+                    badgeText.Text = "En parte";
+                }
+                else if (markedNow)
+                {
+                    statusPill.Visibility = Visibility.Visible;
+                    statusPill.Background = RiskHighBg;
+                    statusPill.BorderBrush = CyberCyanBrush;
+                    badgeText.Foreground = CyberCyanBrush;
+                    badgeText.Text = "Se aplicará";
+                }
+                else
+                {
+                    statusPill.Visibility = Visibility.Collapsed;
+                }
+            };
+            _tweakCardUpdaters[id] = updateRowUi;
+            updateRowUi(isApplied);
+
+            selectChk.Click += (s, e) =>
+            {
+                _profileSelectionName = null;
+                if (selectChk.IsChecked == true) _profileSelection.Add(id);
+                else _profileSelection.Remove(id);
+                bool nowApplied = _tweakStates.ContainsKey(id) && _tweakStates[id];
+                updateRowUi(nowApplied);
+                UpdateWinUtilActionBar();
+            };
+
+            row.MouseEnter += (s, e) =>
+            {
+                if (_profileSelection.Contains(id)) return;
+                row.Background = WinUtilRowHoverBrush;
+                row.SetResourceReference(Border.BorderBrushProperty, "MaterialEdge");
+            };
+            row.MouseLeave += (s, e) =>
+            {
+                if (_profileSelection.Contains(id)) return;
+                row.Background = Brushes.Transparent;
+                row.BorderBrush = Brushes.Transparent;
+            };
+            label.MouseLeftButtonUp += (s, e) =>
+            {
+                if (!selectChk.IsEnabled) return;
+                selectChk.IsChecked = selectChk.IsChecked != true;
+                selectChk.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            };
+
+            return row;
         }
 
         private UIElement BuildWinUtilView()
@@ -6637,43 +9192,120 @@ $inventory = @(
             if (_sessionAccount != null)
                 headStack.Children.Add(new Border { BorderBrush = RiskHighText, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 12, 0, 0),
                     Child = new TextBlock { Text = "Blackwall se abrió con la cuenta " + WindowsIdentity.GetCurrent().Name + ", pero la sesión es de " + _sessionAccount + ". Los ajustes de usuario y las preferencias se aplicarían a esa otra cuenta, así que están bloqueados; los ajustes de todo el equipo sí funcionan. Para cambiar los tuyos, haz administrador a tu cuenta y abre Blackwall desde ella.", Foreground = TextPrimary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap } });
-            headStack.Children.Add(new TextBlock { Text = "Perfiles de WinUtil: elige uno, mira qué tarjetas se marcan y aplícalo", Foreground = TextSecondary, FontSize = 12, Margin = new Thickness(0, 14, 0, 8) });
-            var profiles = new WrapPanel();
+
+            var profiles = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+            profiles.Children.Add(new TextBlock { Text = "Selecciones recomendadas", Foreground = TextSecondary, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 4) });
             foreach (string profileName in WinUtilProfiles.Keys)
             {
                 string name = profileName;
                 Button profile = CreateStyledButton(name, _profileSelectionName == name);
-                profile.Margin = new Thickness(0, 0, 8, 6);
+                profile.Margin = new Thickness(0, 0, 6, 4);
+                profile.Padding = new Thickness(12, 5, 12, 5);
                 profile.ToolTip = ProfileHints[name];
                 profile.Click += (s, e) => SelectProfile(name);
+                _winutilProfileButtons[name] = profile;
                 profiles.Children.Add(profile);
             }
+
+            Button clearBtn = CreateStyledButton("Limpiar", false);
+            clearBtn.Margin = new Thickness(6, 0, 6, 4);
+            clearBtn.Padding = new Thickness(10, 5, 10, 5);
+            clearBtn.ToolTip = "Desmarcar todos los ajustes seleccionados";
+            clearBtn.Click += (s, e) => ClearWinUtilSelection();
+            profiles.Children.Add(clearBtn);
+
+            Button selectActiveBtn = CreateStyledButton("Seleccionar activos", false);
+            selectActiveBtn.Margin = new Thickness(0, 0, 6, 4);
+            selectActiveBtn.Padding = new Thickness(10, 5, 10, 5);
+            selectActiveBtn.ToolTip = "Marcar todos los ajustes de WinUtil que están aplicados actualmente en el equipo";
+            selectActiveBtn.Click += (s, e) => SelectActiveWinUtilTweaks();
+            profiles.Children.Add(selectActiveBtn);
+
+            Button appxBtn = CreateStyledButton("Apps preinstaladas (AppX)", _profileSelection.Contains("winutil_remove_microsoft_apps"));
+            appxBtn.IsEnabled = _sessionAccount == null;
+            appxBtn.Margin = new Thickness(0, 0, 0, 4);
+            appxBtn.Padding = new Thickness(10, 5, 10, 5);
+            appxBtn.ToolTip = "Incluir o quitar de la selección la eliminación segura de apps preinstaladas de Microsoft";
+            appxBtn.Click += (s, e) => ToggleAppXRemovalSelection();
+            _winutilAppxBtn = appxBtn;
+            profiles.Children.Add(appxBtn);
+
             headStack.Children.Add(profiles);
-            if (_profileSelectionName != null)
+
+            var actionBar = new DockPanel();
+            _winutilApplySelectedBtn = CreateStyledButton("Aplicar seleccionados (0)", true);
+            _winutilApplySelectedBtn.Margin = new Thickness(8, 0, 0, 0);
+            _winutilApplySelectedBtn.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", _winutilApplySelectedBtn, ApplySelectedTweaksAsync);
+            DockPanel.SetDock(_winutilApplySelectedBtn, Dock.Right);
+            actionBar.Children.Add(_winutilApplySelectedBtn);
+
+            _winutilRevertSelectedBtn = CreateStyledButton("Revertir seleccionados (0)", false);
+            _winutilRevertSelectedBtn.Margin = new Thickness(8, 0, 0, 0);
+            _winutilRevertSelectedBtn.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", _winutilRevertSelectedBtn, RevertSelectedTweaksAsync);
+            DockPanel.SetDock(_winutilRevertSelectedBtn, Dock.Right);
+            actionBar.Children.Add(_winutilRevertSelectedBtn);
+
+            _winutilSelectionSummary = new TextBlock { Foreground = TextPrimary, FontSize = 12.2, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            actionBar.Children.Add(_winutilSelectionSummary);
+            UpdateWinUtilActionBar();
+
+            var actionFrame = new Border
             {
-                var bar = new DockPanel();
-                Button apply = CreateStyledButton(_profileSelection.Count == 0 ? "Ya está todo aplicado" : "Revisar y aplicar " + _profileSelection.Count, true);
-                apply.IsEnabled = _profileSelection.Count > 0;
-                apply.Margin = new Thickness(8, 0, 0, 0);
-                apply.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", apply, ApplySelectedProfileAsync);
-                DockPanel.SetDock(apply, Dock.Right);
-                bar.Children.Add(apply);
-                Button cancel = CreateStyledButton("Cancelar", false);
-                cancel.Click += (s, e) => SelectProfile(_profileSelectionName);
-                DockPanel.SetDock(cancel, Dock.Right);
-                bar.Children.Add(cancel);
-                bar.Children.Add(new TextBlock { Text = "Perfil «" + _profileSelectionName + "»: " + (_profileSelection.Count == 0 ? "todo lo que incluye ya está activo." : _profileSelection.Count + (_profileSelection.Count == 1 ? " tarjeta marcada" : " tarjetas marcadas") + " con «Se aplicará». Lo ya activo no cambia."), Foreground = TextPrimary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center });
-                headStack.Children.Add(new Border { BorderBrush = CyberCyanBrush, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 8, 0, 0), Child = bar });
-            }
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(14, 8, 14, 8),
+                Margin = new Thickness(0, 10, 0, 0),
+                Child = actionBar
+            };
+            actionFrame.SetResourceReference(Border.BackgroundProperty, "MaterialButtonSurface");
+            actionFrame.SetResourceReference(Border.BorderBrushProperty, "MaterialEdge");
+            headStack.Children.Add(actionFrame);
+
             Func<string, List<Dictionary<string, object>>> inGroup = g => section.Where(t => GetStr(t, "group") == g && (TweakAvailable(t) || IsTweakOn(t))).ToList();
-            AddSearchableGroups(root, (groups, filters) =>
+            var filters = new List<Func<string, int>>();
+            var columnsGrid = new Grid();
+            columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            columnsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
+
+            var leftCol = new StackPanel();
+            AddWinUtilChecklistGroup(leftCol, filters, "Esenciales", "Essential Tweaks", RiskLowText, inGroup("esenciales"));
+            Grid.SetColumn(leftCol, 0);
+            columnsGrid.Children.Add(leftCol);
+
+            var midCol = new StackPanel();
+            AddWinUtilChecklistGroup(midCol, filters, "Avanzados", "precaución", RiskMedText, inGroup("avanzados"));
+            AddWinUtilChecklistGroup(midCol, filters, "Planes de energía", "PC de escritorio", CyberCyanBrush, inGroup("energia"));
+            Grid.SetColumn(midCol, 2);
+            columnsGrid.Children.Add(midCol);
+
+            var rightCol = new StackPanel();
+            Func<string, int> filterPreferences;
+            rightCol.Children.Add(BuildFilterablePreferences(section.Where(t => IsPreference(t) && TweakAvailable(t)).ToList(), out filterPreferences));
+            filters.Add(filterPreferences);
+            rightCol.Children.Add(BuildCleanupCard());
+            Grid.SetColumn(rightCol, 4);
+            columnsGrid.Children.Add(rightCol);
+
+            var empty = CreateBanner("Sin resultados", "Prueba con otro texto.");
+            var bodyPanel = new StackPanel();
+            bodyPanel.Children.Add(empty);
+            bodyPanel.Children.Add(columnsGrid);
+
+            Action<string> applyFilter = query =>
             {
-                AddTweakGroup(groups, filters, "Esenciales", "Essential Tweaks de WinUtil", RiskLowText, inGroup("esenciales"));
-                AddTweakGroup(groups, filters, "Avanzados", "precaución · Advanced Tweaks", RiskMedText, inGroup("avanzados"));
-                AddTweakGroup(groups, filters, "Planes de energía", "solo PC de escritorio", CyberCyanBrush, inGroup("energia"));
-            });
-            root.Children.Add(BuildPreferencesCard(section.Where(t => IsPreference(t) && TweakAvailable(t)).ToList()));
-            root.Children.Add(BuildCleanupCard());
+                int c = 0;
+                foreach (var filter in filters) c += filter(query);
+                empty.Visibility = c == 0 && _hardware != null ? Visibility.Visible : Visibility.Collapsed;
+            };
+            var search = (FrameworkElement)CreateSectionSearch(_tweakSearchText, value => { _tweakSearchText = value; applyFilter(value); });
+            search.Margin = new Thickness(0, 10, 0, 0);
+            headStack.Children.Add(search);
+            applyFilter(_tweakSearchText);
+
+            root.Children.Add(bodyPanel);
             return root;
         }
 
@@ -6682,6 +9314,7 @@ $inventory = @(
         // (Blackwall restarts Explorer after applying) or "restart" (only after restarting the PC).
         private readonly Dictionary<string, bool> _pendingPreferences = new Dictionary<string, bool>();
         private bool _restartScheduled;
+        private Action _syncWinUtilPreferences;
 
         private static readonly string[][] PreferenceGroups =
         {
@@ -6690,96 +9323,211 @@ $inventory = @(
             new[] { "restart", "Al reiniciar el equipo", "Windows las lee al arrancar. Usa «Aplicar y reiniciar ahora»." }
         };
 
+        private static readonly SolidColorBrush SwitchOnTrackDark = CreateFrozenBrush(17, 56, 43);
+        private static readonly SolidColorBrush SwitchOnTrackLight = CreateFrozenBrush(22, 104, 72);
+
         private Button CreateSwitch(bool on, bool enabled, string name)
         {
-            var knob = new System.Windows.Shapes.Ellipse { Width = 16, Height = 16, Fill = on ? Brushes.White : TextSecondary, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 2, 0) };
-            var track = new Border { Width = 42, Height = 22, CornerRadius = new CornerRadius(11), Background = on ? RiskLowText : BgElevated, BorderBrush = on ? RiskLowText : BorderSubtle, BorderThickness = new Thickness(1), Child = knob };
+            var knob = new System.Windows.Shapes.Ellipse { Width = 14, Height = 14, Fill = on ? Brushes.White : TextSecondary, HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, 0, 3, 0) };
+            var track = new Border { Width = 38, Height = 20, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1), Child = knob };
+            ApplySwitchVisual(track, knob, on);
             var button = new Button { Content = track, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0), MinHeight = 0, Cursor = Cursors.Hand, IsEnabled = enabled, VerticalAlignment = VerticalAlignment.Center, Opacity = enabled ? 1 : 0.5 };
             button.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
             System.Windows.Automation.AutomationProperties.SetName(button, name + (on ? ": activado" : ": desactivado"));
             return button;
         }
 
+        private void ApplySwitchVisual(Border track, System.Windows.Shapes.Ellipse knob, bool on)
+        {
+            knob.Fill = on ? Brushes.White : TextSecondary;
+            knob.HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            if (on)
+            {
+                track.SetResourceReference(Border.BackgroundProperty, "SwitchOnTrack");
+                track.SetResourceReference(Border.BorderBrushProperty, "SwitchOnEdge");
+            }
+            else
+            {
+                track.SetResourceReference(Border.BackgroundProperty, "MaterialButtonSurface");
+                track.SetResourceReference(Border.BorderBrushProperty, "MaterialEdge");
+            }
+        }
+
         private UIElement BuildPreferencesCard(List<Dictionary<string, object>> prefs)
         {
+            Func<string, int> unused;
+            return BuildFilterablePreferences(prefs, out unused);
+        }
+
+        private UIElement BuildFilterablePreferences(List<Dictionary<string, object>> prefs, out Func<string, int> filter)
+        {
             Border card = CreateCardContainer();
-            card.Margin = new Thickness(0, 0, 0, 14);
+            card.Padding = new Thickness(14, 12, 14, 12);
+            card.Margin = new Thickness(0, 0, 0, 12);
             var stack = new StackPanel();
-            stack.Children.Add(new TextBlock { Text = "Preferencias", Foreground = CyberCyanBrush, FontWeight = FontWeights.Bold, FontSize = 15.5 });
-            stack.Children.Add(new TextBlock { Text = "Customize Preferences de WinUtil. Cambia los interruptores que quieras y léelos con calma: no se aplica nada hasta que pulses el botón. Cada interruptor muestra el estado real de Windows y cada cambio se guarda para poder revertirlo.", Foreground = TextSecondary, FontSize = 12.3, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 6) });
+            var hdr = new DockPanel();
+            var cnt = new TextBlock { Text = prefs.Count.ToString(), Foreground = TextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(cnt, Dock.Right);
+            hdr.Children.Add(cnt);
+            var nameStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            nameStack.Children.Add(new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, Fill = TextSecondary, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
+            nameStack.Children.Add(new TextBlock { Text = "Preferencias", Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center });
+            nameStack.Children.Add(new TextBlock { Text = " · Windows", Foreground = TextSecondary, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+            hdr.Children.Add(nameStack);
+            stack.Children.Add(new Border { BorderBrush = BorderSubtle, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(0, 0, 0, 7), Margin = new Thickness(0, 0, 0, 4), Child = hdr });
+
             bool known = _hardware != null && _loadedModules.Contains("tweaks");
-            if (prefs.Count == 0) stack.Children.Add(new TextBlock { Text = _hardware == null ? "Se mostrarán en cuanto se identifique el equipo." : "No hay preferencias disponibles para este equipo.", Foreground = TextSecondary, FontSize = 12.3 });
+            if (prefs.Count == 0 && _hardware != null) stack.Children.Add(new TextBlock { Text = "No hay preferencias disponibles para este equipo.", Foreground = TextSecondary, FontSize = 12 });
+
+            var actionHost = new StackPanel();
+            var prefUpdaters = new List<Action>();
+            Action rebuildPrefActions = null;
+            rebuildPrefActions = () =>
+            {
+                actionHost.Children.Clear();
+                if (_restartScheduled)
+                {
+                    var bar = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+                    Button cancel = CreateStyledButton("Cancelar el reinicio", true);
+                    cancel.Margin = new Thickness(8, 0, 0, 0);
+                    cancel.Click += (s, e) => CancelRestart();
+                    DockPanel.SetDock(cancel, Dock.Right);
+                    bar.Children.Add(cancel);
+                    bar.Children.Add(new TextBlock { Text = "El equipo se reiniciará en unos segundos para aplicar las preferencias. Guarda tu trabajo.", Foreground = RiskMedText, FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+                    actionHost.Children.Add(bar);
+                }
+                else if (_pendingPreferences.Count > 0)
+                {
+                    bool needsRestart = _pendingPreferences.Keys.Any(id => prefs.Any(p => GetStr(p, "id") == id && GetStr(p, "applyMode") == "restart"));
+                    var bar = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+                    Button apply = CreateStyledButton(needsRestart ? "Aplicar y reiniciar ahora" : "Aplicar preferencias (" + _pendingPreferences.Count + ")", true);
+                    apply.Padding = new Thickness(12, 6, 12, 6);
+                    apply.Margin = new Thickness(0, 0, 6, 4);
+                    apply.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", apply, () => ApplyPendingPreferencesAsync(needsRestart));
+                    bar.Children.Add(apply);
+                    if (needsRestart)
+                    {
+                        Button later = CreateStyledButton("Aplicar sin reiniciar", false);
+                        later.Padding = new Thickness(10, 6, 10, 6);
+                        later.Margin = new Thickness(0, 0, 6, 4);
+                        later.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", later, () => ApplyPendingPreferencesAsync(false));
+                        bar.Children.Add(later);
+                    }
+                    Button discard = CreateStyledButton("Descartar", false);
+                    discard.Padding = new Thickness(10, 6, 10, 6);
+                    discard.Margin = new Thickness(0, 0, 0, 4);
+                    discard.Click += (s, e) =>
+                    {
+                        _pendingPreferences.Clear();
+                        foreach (var u in prefUpdaters) u();
+                        rebuildPrefActions();
+                    };
+                    bar.Children.Add(discard);
+                    actionHost.Children.Add(bar);
+                }
+            };
+
+            var groups = new List<Func<string, int>>();
             foreach (var group in PreferenceGroups)
             {
                 var inGroup = prefs.Where(p => GetStr(p, "applyMode") == group[0]).ToList();
                 if (inGroup.Count == 0) continue;
-                var header = new StackPanel { Margin = new Thickness(0, 12, 0, 4) };
-                header.Children.Add(new TextBlock { Text = group[1], Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 13.5 });
-                header.Children.Add(new TextBlock { Text = group[2], Foreground = TextSecondary, FontSize = 11.8, TextWrapping = TextWrapping.Wrap });
-                stack.Children.Add(new Border { BorderBrush = BorderSubtle, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(0, 0, 0, 6), Child = header });
-                var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
+                var grpLabel = new TextBlock { Text = group[1].ToUpperInvariant(), Foreground = TextSecondary, FontWeight = FontWeights.Bold, FontSize = 10, Margin = new Thickness(4, 8, 0, 3), ToolTip = group[2] };
+                ToolTipService.SetInitialShowDelay(grpLabel, 1000);
+                stack.Children.Add(grpLabel);
+                var listPanel = new StackPanel();
+                var entries = new Dictionary<UIElement, string>();
                 foreach (var p in inGroup)
                 {
                     var pref = p;
                     string id = GetStr(pref, "id");
+                    string pTitle = GetStr(pref, "title");
+                    string pSummary = GetStr(pref, "summary");
                     bool current = _tweakStates.ContainsKey(id) && _tweakStates[id];
                     bool pending = _pendingPreferences.ContainsKey(id);
                     bool shown = pending ? _pendingPreferences[id] : current;
-                    var row = new DockPanel { Margin = new Thickness(0, 6, 16, 6), Tag = id };
-                    Button toggle = CreateSwitch(shown, known && !_restartScheduled, GetStr(pref, "title"));
-                    toggle.Margin = new Thickness(10, 0, 0, 0);
-                    toggle.Click += (s, e) =>
+                    var row = new DockPanel { Margin = new Thickness(4, 3, 2, 3), Tag = id };
+                    if (!string.IsNullOrWhiteSpace(pSummary))
                     {
-                        bool wanted = !shown;
-                        if (wanted == current) _pendingPreferences.Remove(id); else _pendingPreferences[id] = wanted;
-                        RenderCurrentTab();
-                    };
+                        row.ToolTip = pTitle;
+                        ToolTipService.SetInitialShowDelay(row, 1200);
+                        ToolTipService.SetShowDuration(row, 15000);
+                        bool tipBuilt = false;
+                        row.ToolTipOpening += (s, e) =>
+                        {
+                            if (tipBuilt) return;
+                            tipBuilt = true;
+                            var tip = new StackPanel { MaxWidth = 320 };
+                            tip.Children.Add(new TextBlock { Text = pTitle, FontWeight = FontWeights.SemiBold, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+                            tip.Children.Add(new TextBlock { Text = pSummary, Foreground = TextSecondary, FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap });
+                            row.ToolTip = tip;
+                        };
+                    }
+                    Button toggle = CreateSwitch(shown, known && !_restartScheduled && (_sessionAccount == null || !TouchesUserHive(pref)), pTitle);
+                    toggle.Margin = new Thickness(8, 0, 0, 0);
                     DockPanel.SetDock(toggle, Dock.Right);
                     row.Children.Add(toggle);
-                    var text = new StackPanel();
-                    text.Children.Add(new TextBlock { Text = GetStr(pref, "title") + (pending ? "  ● cambio pendiente" : ""), Foreground = pending ? CyberCyanBrush : TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 12.8, TextWrapping = TextWrapping.Wrap });
-                    text.Children.Add(new TextBlock { Text = GetStr(pref, "summary"), Foreground = TextSecondary, FontSize = 11.5, TextWrapping = TextWrapping.Wrap });
-                    row.Children.Add(text);
-                    grid.Children.Add(row);
+                    var titleText = new TextBlock
+                    {
+                        Text = pTitle + (pending ? " ●" : ""),
+                        Foreground = pending ? CyberCyanBrush : TextPrimary,
+                        FontWeight = pending ? FontWeights.SemiBold : FontWeights.Normal,
+                        FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    };
+                    row.Children.Add(titleText);
+
+                    Action syncRow = () =>
+                    {
+                        bool nowCur = _tweakStates.ContainsKey(id) && _tweakStates[id];
+                        bool nowPend = _pendingPreferences.ContainsKey(id);
+                        bool nowShown = nowPend ? _pendingPreferences[id] : nowCur;
+                        var trk = toggle.Content as Border;
+                        var knb = trk == null ? null : trk.Child as System.Windows.Shapes.Ellipse;
+                        if (trk != null && knb != null) ApplySwitchVisual(trk, knb, nowShown);
+                        System.Windows.Automation.AutomationProperties.SetName(toggle, pTitle + (nowShown ? ": activado" : ": desactivado"));
+                        titleText.Text = pTitle + (nowPend ? " ●" : "");
+                        titleText.Foreground = nowPend ? CyberCyanBrush : TextPrimary;
+                        titleText.FontWeight = nowPend ? FontWeights.SemiBold : FontWeights.Normal;
+                    };
+                    prefUpdaters.Add(syncRow);
+
+                    toggle.Click += (s, e) =>
+                    {
+                        bool nowCur = _tweakStates.ContainsKey(id) && _tweakStates[id];
+                        bool nowShown = _pendingPreferences.ContainsKey(id) ? _pendingPreferences[id] : nowCur;
+                        bool wanted = !nowShown;
+                        if (wanted == nowCur) _pendingPreferences.Remove(id); else _pendingPreferences[id] = wanted;
+                        syncRow();
+                        rebuildPrefActions();
+                    };
+                    listPanel.Children.Add(row);
+                    entries.Add(row, pTitle + " " + pSummary + " " + GetStr(pref, "description"));
                 }
-                stack.Children.Add(grid);
-            }
-            if (_restartScheduled)
-            {
-                var bar = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
-                Button cancel = CreateStyledButton("Cancelar el reinicio", true);
-                cancel.Margin = new Thickness(8, 0, 0, 0);
-                cancel.Click += (s, e) => CancelRestart();
-                DockPanel.SetDock(cancel, Dock.Right);
-                bar.Children.Add(cancel);
-                bar.Children.Add(new TextBlock { Text = "El equipo se reiniciará en unos segundos para aplicar las preferencias. Guarda tu trabajo.", Foreground = RiskMedText, FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
-                stack.Children.Add(bar);
-            }
-            else if (_pendingPreferences.Count > 0)
-            {
-                bool needsRestart = _pendingPreferences.Keys.Any(id => prefs.Any(p => GetStr(p, "id") == id && GetStr(p, "applyMode") == "restart"));
-                var bar = new DockPanel { Margin = new Thickness(0, 14, 0, 0) };
-                Button apply = CreateStyledButton(needsRestart ? "Aplicar y reiniciar ahora" : "Aplicar preferencias (" + _pendingPreferences.Count + ")", true);
-                apply.Margin = new Thickness(8, 0, 0, 0);
-                apply.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", apply, () => ApplyPendingPreferencesAsync(needsRestart));
-                DockPanel.SetDock(apply, Dock.Right);
-                bar.Children.Add(apply);
-                if (needsRestart)
+                stack.Children.Add(listPanel);
+                groups.Add(query =>
                 {
-                    Button later = CreateStyledButton("Aplicar sin reiniciar", false);
-                    later.Margin = new Thickness(8, 0, 0, 0);
-                    later.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", later, () => ApplyPendingPreferencesAsync(false));
-                    DockPanel.SetDock(later, Dock.Right);
-                    bar.Children.Add(later);
-                }
-                Button discard = CreateStyledButton("Descartar", false);
-                discard.Click += (s, e) => { _pendingPreferences.Clear(); RenderCurrentTab(); };
-                DockPanel.SetDock(discard, Dock.Right);
-                bar.Children.Add(discard);
-                bar.Children.Add(new TextBlock { Text = _pendingPreferences.Count + (_pendingPreferences.Count == 1 ? " cambio pendiente" : " cambios pendientes") + (needsRestart ? ". Se aplican, se comprueban y, si todo está bien, el equipo se reinicia." : ". Antes se comprueba el punto de restauración."), Foreground = TextPrimary, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
-                stack.Children.Add(bar);
+                    int count = FilterWinUtilRows(entries, query);
+                    grpLabel.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    return count;
+                });
             }
+            _syncWinUtilPreferences = () =>
+            {
+                foreach (var update in prefUpdaters) update();
+                rebuildPrefActions();
+            };
+            rebuildPrefActions();
+            stack.Children.Add(actionHost);
             card.Child = stack;
+            filter = query =>
+            {
+                int count = groups.Sum(group => group(query ?? ""));
+                cnt.Text = count.ToString();
+                card.Visibility = _restartScheduled || count > 0 || string.IsNullOrEmpty(query) ? Visibility.Visible : Visibility.Collapsed;
+                return count;
+            };
             return card;
         }
 
@@ -6787,7 +9535,7 @@ $inventory = @(
         internal Task SetPreferenceAsync(Dictionary<string, object> pref, bool on)
         {
             string title = GetStr(pref, "title") + (on ? ": activar" : ": desactivar");
-            var change = new Dictionary<string, object> { { "id", GetStr(pref, "id") + (on ? "#on" : "#off") }, { "title", title }, { "shortTitle", title }, { "applyOps", pref[on ? "applyOps" : "undoOps"] } };
+            var change = new Dictionary<string, object> { { "id", GetStr(pref, "id") + (on ? "#on" : "#off") }, { "title", title }, { "shortTitle", title }, { "preference", true }, { "applyOps", pref[on ? "applyOps" : "undoOps"] } };
             foreach (string key in new[] { "requires", "osCompatibility", "deviceScope" }) if (pref.ContainsKey(key)) change[key] = pref[key];
             return _executeTweakAction(change, true);
         }
@@ -6834,7 +9582,7 @@ $inventory = @(
                     catch (Exception ex) { problems.Add(GetStr(pref, "title") + ": " + ex.Message); AppendLog(GetStr(pref, "title") + ": " + ex.Message, "ERROR"); }
                 }
                 StepOperation(activity, "Comprobando cada preferencia en el registro", true, false);
-                await RefreshTweaksStateNativeAsync();
+                await RefreshTweaksAfterChangeAsync();
                 foreach (var pair in applied)
                 {
                     bool now = _tweakStates.ContainsKey(GetStr(pair.Key, "id")) && _tweakStates[GetStr(pair.Key, "id")];
@@ -6855,7 +9603,7 @@ $inventory = @(
             }
             else if (problems.Count > 0) SetStatus("✕ " + problems.Count + " preferencias no se aplicaron; no se reinicia", string.Join("; ", problems));
             else SetStatus("● Preferencias aplicadas y comprobadas", "Listo");
-            RenderCurrentTab();
+            if (_restartScheduled || CurrentModuleKey() != "tweaks") RenderCurrentTab();
         }
 
         private bool ConfirmRestart()
@@ -6883,9 +9631,22 @@ $inventory = @(
         // elevated Explorer of its own.
         private async Task RestartExplorerAsync()
         {
-            await Task.Run(() => { int code; RunSystemToolDirect("taskkill.exe", "/f /im explorer.exe", out code, 15000); });
-            for (int i = 0; i < 20 && Process.GetProcessesByName("explorer").Length == 0; i++) await Task.Delay(250);
-            if (Process.GetProcessesByName("explorer").Length == 0) SetStatus("▲ El Explorador no volvió solo: cierra sesión y vuelve a entrar", "Preferencias");
+            int session;
+            using (var current = Process.GetCurrentProcess()) session = current.SessionId;
+            await Task.Run(() => { int code; RunSystemToolDirect("taskkill.exe", "/f /fi \"SESSION eq " + session + "\" /im explorer.exe", out code, 15000); });
+            for (int i = 0; i < 20; i++)
+            {
+                bool running = false;
+                foreach (var process in Process.GetProcessesByName("explorer"))
+                using (process)
+                {
+                    try { if (process.SessionId == session) running = true; }
+                    catch (InvalidOperationException) { }
+                }
+                if (running) return;
+                await Task.Delay(250);
+            }
+            SetStatus("▲ El Explorador no volvió solo: cierra sesión y vuelve a entrar", "Preferencias");
         }
 
         // ── Ceito: en pausa, solo para revertir; al entrar siempre pasa por un asistente.
@@ -6899,42 +9660,11 @@ $inventory = @(
         private Func<Task> _restartExplorer;
         private Func<bool> _confirmRestart;
         private Func<string, bool> _runShutdown;
-        private readonly RotateTransform _ceitoEdgeRotation = new RotateTransform(0, 0.5, 0.5);
-        private ScaleTransform _ceitoEmblemScale;
         private RotateTransform _ceitoWaitRotation;
         private int _ceitoDirection = 1;
 
-        private void SetCeitoEdgeMotion(bool running)
-        {
-            if (running && MotionAllowed && !_ceitoEdgeRotation.HasAnimatedProperties) _ceitoEdgeRotation.BeginAnimation(RotateTransform.AngleProperty, SlowSpin(6));
-            else if (!running && _ceitoEdgeRotation.HasAnimatedProperties) _ceitoEdgeRotation.BeginAnimation(RotateTransform.AngleProperty, null);
-        }
-
         private void SetCeitoMotion(bool running)
         {
-            SetCeitoEdgeMotion(running);
-            if (_ceitoEmblemScale != null)
-            {
-                var scale = _ceitoEmblemScale;
-                if (!running)
-                {
-                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-                }
-                else if (!scale.HasAnimatedProperties)
-                {
-                    var pop = new DoubleAnimation(0.55, 1, TimeSpan.FromMilliseconds(460)) { EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.5 } };
-                    pop.Completed += (s, e) =>
-                    {
-                        if (_ceitoEmblemScale != scale || !MotionAllowed || !IsVisible || !IsActive || WindowState == WindowState.Minimized || _activeTab != "ceito" || _ceitoUnlocked) return;
-                        var breathe = new DoubleAnimation(1, 1.05, TimeSpan.FromSeconds(1.6)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
-                        scale.BeginAnimation(ScaleTransform.ScaleXProperty, breathe);
-                        scale.BeginAnimation(ScaleTransform.ScaleYProperty, breathe);
-                    };
-                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
-                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
-                }
-            }
             if (_ceitoWaitRotation != null)
             {
                 if (running && !_ceitoWaitRotation.HasAnimatedProperties)
@@ -6944,23 +9674,18 @@ $inventory = @(
             }
         }
 
-        // Round emblem for each step, with a slow breathing pulse.
         private FrameworkElement CeitoEmblem(string glyph, Color tint)
         {
             var fill = new RadialGradientBrush(Color.FromArgb(150, tint.R, tint.G, tint.B), Color.FromArgb(18, tint.R, tint.G, tint.B)) { GradientOrigin = new Point(0.35, 0.3) };
-            var ring = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1), RelativeTransform = _ceitoEdgeRotation };
+            var ring = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
             ring.GradientStops.Add(new GradientStop(ColorHex("#4E101C"), 0));
             ring.GradientStops.Add(new GradientStop(ColorHex("#FF665D"), 0.3));
             ring.GradientStops.Add(new GradientStop(ColorHex("#FFC0A4"), 0.7));
             ring.GradientStops.Add(new GradientStop(ColorHex("#8D1529"), 1));
-            var emblem = new Border { Width = 84, Height = 84, CornerRadius = new CornerRadius(42), Background = fill, BorderBrush = ring, BorderThickness = new Thickness(2.5), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 14),
-                Child = new TextBlock { Text = glyph, FontSize = 38, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
-                Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = tint, BlurRadius = 26, ShadowDepth = 0, Opacity = 0.55 } };
-            var scale = new ScaleTransform(1, 1);
-            _ceitoEmblemScale = scale;
-            emblem.RenderTransformOrigin = new Point(0.5, 0.5);
-            emblem.RenderTransform = scale;
-            return emblem;
+            fill.Freeze();
+            ring.Freeze();
+            return new Border { Width = 84, Height = 84, CornerRadius = new CornerRadius(42), Background = fill, BorderBrush = ring, BorderThickness = new Thickness(2.5), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 14),
+                Child = new TextBlock { Text = glyph, FontSize = 38, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
         }
 
         private UIElement BuildCeitoView()
@@ -6972,7 +9697,7 @@ $inventory = @(
             root.Children.Add(BuildTweaksHeader("Ceito · en pausa", section, false, out headStack));
             headStack.Children.Add(new Border { Background = RiskMedBg, CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 12, 0, 0),
                 Child = new TextBlock { Text = "⚠ Sección experimental en pausa: no se pueden aplicar ajustes nuevos. Lo que se aplicó con Ceito, en este o en otro equipo y con cualquier versión de Blackwall, aparece como activo y se puede revertir.", Foreground = RiskMedText, FontSize = 12.5, TextWrapping = TextWrapping.Wrap } });
-            AddSearchableGroups(root, (groups, filters) =>
+            AddSearchableGroups(root, headStack, (groups, filters) =>
             {
                 AddTweakGroup(groups, filters, "Ceito", "solo para revertir", RiskMedText, section.Where(t => !GetBool(t, "retired")).ToList());
                 AddTweakGroup(groups, filters, "Retirados", "aparecen solo mientras están aplicados", RiskHighText, section.Where(t => GetBool(t, "retired") && IsTweakOn(t)).ToList());
@@ -6989,8 +9714,7 @@ $inventory = @(
             card.VerticalAlignment = VerticalAlignment.Center;
             card.Padding = new Thickness(40, 30, 40, 26);
             card.CornerRadius = new CornerRadius(22);
-            // The red liquid-silver bevel of the scan edge, turning slowly, with a soft ember glow.
-            var bevel = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1), RelativeTransform = _ceitoEdgeRotation };
+            var bevel = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
             bevel.GradientStops.Add(new GradientStop(ColorHex("#4E101C"), 0));
             bevel.GradientStops.Add(new GradientStop(ColorHex("#FF665D"), 0.25));
             bevel.GradientStops.Add(new GradientStop(ColorHex("#8D1529"), 0.53));
@@ -6998,16 +9722,14 @@ $inventory = @(
             bevel.GradientStops.Add(new GradientStop(ColorHex("#4E101C"), 1));
             card.BorderBrush = bevel;
             card.BorderThickness = new Thickness(2.5);
-            card.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = ColorHex("#E0303F"), BlurRadius = 34, ShadowDepth = 0, Opacity = 0.32 };
+            bevel.Freeze();
+            var halo = new RadialGradientBrush(Color.FromArgb(110, 224, 48, 63), Color.FromArgb(0, 224, 48, 63));
+            halo.Freeze();
+            outer.Background = halo;
             var stack = new StackPanel();
-            var steps = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 18) };
-            for (int i = 0; i < 3; i++)
-            {
-                var pill = new Border { Width = i == _ceitoStep ? 30 : 8, Height = 8, CornerRadius = new CornerRadius(4), Margin = new Thickness(4, 0, 4, 0), Background = i <= _ceitoStep ? CyberCyanBrush : BorderSubtle };
-                if (i == _ceitoStep && MotionAllowed) pill.BeginAnimation(FrameworkElement.WidthProperty, new DoubleAnimation(8, 30, TimeSpan.FromMilliseconds(320)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-                steps.Children.Add(pill);
-            }
-            stack.Children.Add(steps);
+            stack.Children.Add(new TextBlock { Text = "Paso " + (_ceitoStep + 1) + " de 3", Foreground = TextSecondary, FontSize = 13, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 14) });
+            if (_ceitoStep == 0) stack.Children.Add(CeitoEmblem("⚠", ColorHex("#FF5A4E")));
+            if (_ceitoStep == 2) stack.Children.Add(CeitoEmblem("🛡", ColorHex("#FF7A5C")));
             var body = new StackPanel();
             Button back = CreateStyledButton("Atrás", false);
             Button next = CreateStyledButton("Siguiente", true);
@@ -7015,7 +9737,6 @@ $inventory = @(
             Func<string, double, Brush, TextBlock> text = (value, size, color) => new TextBlock { Text = value, FontSize = size, Foreground = color, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, Margin = new Thickness(0, 0, 0, 10) };
             if (_ceitoStep == 0)
             {
-                body.Children.Add(CeitoEmblem("⚠", ColorHex("#FF5A4E")));
                 body.Children.Add(text("Ceito es experimental", 22, TextPrimary));
                 body.Children.Add(text("Esta parte de Blackwall todavía es totalmente experimental y no se recomienda usarla. Reúne ajustes de rendimiento que vinieron de Ceito Tweaks: muchos no tienen documentación oficial de Microsoft y algunos ya se retiraron porque no mejoraban nada o podían perjudicar al equipo.", 13, TextSecondary));
                 body.Children.Add(text("Por ahora está en pausa: solo sirve para ver y revertir lo que ya se aplicó.", 13, TextPrimary));
@@ -7030,9 +9751,7 @@ $inventory = @(
                         _ceitoChecking = true;
                         Func<Task> check = async () =>
                         {
-                            string status;
-                            try { status = await _checkRestorePoint(); } catch (Exception) { status = "none"; }
-                            _ceitoRestoreStatus = status;
+                            await VerifyRestorePointAsync(true);
                             _ceitoChecking = false;
                             if (_activeTab == "ceito" && !_ceitoUnlocked) RenderCurrentTab();
                         };
@@ -7047,17 +9766,7 @@ $inventory = @(
                 }
                 else if (_ceitoRestoreStatus == "ok")
                 {
-                    var check = text("✓", 46, RiskLowText);
-                    var grow = new ScaleTransform(1, 1);
-                    check.RenderTransformOrigin = new Point(0.5, 0.5);
-                    check.RenderTransform = grow;
-                    if (MotionAllowed)
-                    {
-                        var pop = new DoubleAnimation(0.3, 1, TimeSpan.FromMilliseconds(420)) { EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.6 } };
-                        grow.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
-                        grow.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
-                    }
-                    body.Children.Add(check);
+                    body.Children.Add(text("✓", 46, RiskLowText));
                     body.Children.Add(text(_restorePointRecord == null ? "Punto de restauración verificado." : "Punto de restauración verificado: " + RestorePointSummary() + ".", 13, TextPrimary));
                 }
                 else
@@ -7067,7 +9776,12 @@ $inventory = @(
                     Button create = CreateStyledButton("Crear punto de restauración ahora", true);
                     create.HorizontalAlignment = HorizontalAlignment.Center;
                     create.IsEnabled = _ceitoRestoreStatus != "unavailable";
-                    create.Click += async (s, e) => await RunUiActionAsync("restore", create, async () => { await CreateRestorePointNowAsync(); _ceitoRestoreStatus = null; RenderCurrentTab(); });
+                    create.Click += async (s, e) => await RunUiActionAsync("restore", create, async () =>
+                    {
+                        await CreateRestorePointNowAsync();
+                        SetRestorePointState(_restorePointRecord, _restorePointStatus, null);
+                        RenderCurrentTab();
+                    });
                     body.Children.Add(create);
                 }
                 var confirm = new CheckBox { IsChecked = _ceitoConfirmed, Foreground = TextPrimary, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 0), Content = new TextBlock { Text = "Confirmo que tengo un punto de restauración y que entiendo que Ceito es experimental", TextWrapping = TextWrapping.Wrap } };
@@ -7078,7 +9792,6 @@ $inventory = @(
             }
             else
             {
-                body.Children.Add(CeitoEmblem("🛡", ColorHex("#FF7A5C")));
                 body.Children.Add(text("Continúas bajo tu propio riesgo", 22, TextPrimary));
                 body.Children.Add(text("Te deseamos lo mejor. Antes de seguir, ten en cuenta:", 13, TextSecondary));
                 foreach (string tip in new[] { "Revierte de uno en uno y comprueba que el equipo va bien antes del siguiente.", "Si algo va raro, «Restablecer todo» deja Windows con sus valores y el punto de restauración es tu red de seguridad.", "Cada operación queda en el registro de cambios con su comprobación.", "Reinicia el equipo después de revertir ajustes de energía o de servicios." })
@@ -7091,9 +9804,8 @@ $inventory = @(
                 // Steps slide in from the side they come from.
                 var slide = new TranslateTransform();
                 body.RenderTransform = slide;
-                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-                slide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(40 * _ceitoDirection, 0, TimeSpan.FromMilliseconds(320)) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
-                body.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320)) { FillBehavior = FillBehavior.Stop });
+                slide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(14 * _ceitoDirection, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = PageEase, FillBehavior = FillBehavior.Stop });
+                body.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.82, 1, TimeSpan.FromMilliseconds(200)) { FillBehavior = FillBehavior.Stop });
             }
             var actions = new DockPanel { Margin = new Thickness(0, 18, 0, 0), LastChildFill = false };
             DockPanel.SetDock(next, Dock.Right);
@@ -7101,7 +9813,7 @@ $inventory = @(
             DockPanel.SetDock(back, Dock.Left);
             actions.Children.Add(back);
             back.Click += (s, e) => { _ceitoDirection = -1; _ceitoStep = Math.Max(0, _ceitoStep - 1); RenderCurrentTab(); };
-            next.Click += (s, e) => { _ceitoDirection = 1; if (_ceitoStep < 2) _ceitoStep++; else { _ceitoUnlocked = true; SetCeitoEdgeMotion(false); } RenderCurrentTab(); };
+            next.Click += (s, e) => { _ceitoDirection = 1; if (_ceitoStep < 2) _ceitoStep++; else _ceitoUnlocked = true; RenderCurrentTab(); };
             stack.Children.Add(actions);
             card.Child = stack;
             outer.Children.Add(card);
@@ -7121,7 +9833,7 @@ $inventory = @(
             string unmet = IsTweakOn(t) ? UnmetRequirement(t) : null;
             string warning = GetBool(t, "retired") ? "Retirado: " + GetStr(t, "retiredReason") + " Reviértelo para volver al valor anterior."
                 : unmet != null && unmet != "aún no se ha identificado el equipo" ? "Está aplicado pero no corresponde a tu equipo (" + unmet + "). Reviértelo para volver a los valores de Windows."
-                : GetStr(t, "riskWarning");
+                : TweakWarning(t);
             string subcat = GetStr(t, "subcategory");
 
             bool isApplied = _tweakStates.ContainsKey(id) && _tweakStates[id];
@@ -7145,6 +9857,7 @@ $inventory = @(
             // 1. TÍTULO + ESTADO: contorno y etiqueta (Activo, En parte, Se aplicará) en lugar del punto de color.
             string riskLabel = risk == "high" ? "Riesgo alto" : risk == "medium" ? "Precaución" : "Riesgo bajo";
             bool frozen = IsFrozen(t);
+            bool selectable = !frozen && GetStr(t, "section") == "winutil" && !IsPreference(t);
             DockPanel titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
             var stateText = new TextBlock { FontSize = 10.5, FontWeight = FontWeights.Bold };
             var stateChip = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(8, 2, 8, 3), Margin = new Thickness(10, 1, 0, 0), VerticalAlignment = VerticalAlignment.Top, Child = stateText };
@@ -7163,6 +9876,30 @@ $inventory = @(
                 else { stateText.Foreground = fg; stateChip.Background = bg; card.BorderBrush = fg; card.BorderThickness = new Thickness(2); }
                 System.Windows.Automation.AutomationProperties.SetName(stateChip, label ?? "");
             };
+            if (selectable)
+            {
+                CheckBox selectChk = new CheckBox
+                {
+                    IsChecked = _profileSelection.Contains(id),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, 2, 8, 0),
+                    Cursor = Cursors.Hand,
+                    ToolTip = "Marcar para aplicar o revertir en lote"
+                };
+                System.Windows.Automation.AutomationProperties.SetName(selectChk, "Seleccionar " + shortTitle);
+                _winutilCheckboxes[id] = selectChk;
+                selectChk.Click += (s, e) =>
+                {
+                    _profileSelectionName = null;
+                    if (selectChk.IsChecked == true) _profileSelection.Add(id);
+                    else _profileSelection.Remove(id);
+                    bool appliedNow = _tweakStates.ContainsKey(id) && _tweakStates[id];
+                    paintState(appliedNow);
+                    UpdateWinUtilActionBar();
+                };
+                DockPanel.SetDock(selectChk, Dock.Left);
+                titleRow.Children.Add(selectChk);
+            }
             TextBlock titleText = new TextBlock
             {
                 Text = shortTitle,
@@ -7284,7 +10021,7 @@ $inventory = @(
                 {
                     Text = "Precaución: " + warning,
                     Foreground = RiskMedText,
-                    FontSize = 11,
+                    FontSize = 12,
                     TextWrapping = TextWrapping.Wrap
                 };
                 sp.Children.Add(warnBox); // safety contract: a risk warning is never hidden behind Detalles
@@ -7325,7 +10062,7 @@ $inventory = @(
                 {
                     drawerPanel.Visibility = Visibility.Visible;
                     drawerPanel.Measure(new Size(Math.Max(160, card.ActualWidth - 36), double.PositiveInfinity));
-                    if (MotionAllowed) drawerPanel.BeginAnimation(FrameworkElement.HeightProperty, new DoubleAnimation(0, drawerPanel.DesiredSize.Height, TimeSpan.FromMilliseconds(180)) { FillBehavior = FillBehavior.Stop, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+                    if (MotionAllowed) drawerPanel.BeginAnimation(FrameworkElement.HeightProperty, new DoubleAnimation(0, drawerPanel.DesiredSize.Height, TimeSpan.FromMilliseconds(180)) { FillBehavior = FillBehavior.Stop, EasingFunction = PageEase });
                 }
                 else if (MotionAllowed)
                 {
@@ -7375,12 +10112,13 @@ $inventory = @(
                 switchButton.IsEnabled = applied || !frozen;
                 paintState(applied);
                 switchButton.SetResourceReference(Control.BackgroundProperty, applied ? "MaterialButtonSurface" : "MaterialSilver");
-                switchButton.Foreground = applied ? TextPrimary : BrushHex("#182232");
+                switchButton.Foreground = applied ? TextPrimary : SilverButtonText;
                 System.Windows.Automation.AutomationProperties.SetName(switchButton, (applied ? "Revertir " : "Aplicar ") + shortTitle);
                 AnimateEntrance(statusText, 2, 180);
                 statusText.Text = nowPartial ? "Aplicado en parte" : applied ? "Detectado como activo" : "No detectado como activo";
                 statusText.Foreground = nowPartial ? RiskMedText : applied ? RiskLowText : TextSecondary;
                 statusText.FontWeight = applied ? FontWeights.Bold : FontWeights.Normal;
+                UpdateWinUtilActionBar();
             };
             _tweakCardUpdaters[id] = updateCardUi;
 
@@ -7400,6 +10138,15 @@ $inventory = @(
                     if (!current && await _confirmApply(shortTitle, new List<Dictionary<string, object>> { t }) == null) return;
                     if (current && !_changes.Any(c => GetStr(c, "id") == id) && !_confirmCatalogRevert(t)) return;
                     await _executeTweakAction(t, !current);
+                    if (ExplorerShellTweaks.Contains(id))
+                    {
+                        try
+                        {
+                            await _restartExplorer();
+                            AppendLog("Se reinició el Explorador de Windows para reflejar «" + shortTitle + "».", "info", "Optimización");
+                        }
+                        catch (Exception ex) { AppendLog("No se pudo reiniciar el Explorador: " + ex.Message, "warn", "Optimización"); }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -7431,67 +10178,193 @@ $inventory = @(
         {
             StackPanel root = new StackPanel();
 
-            WrapPanel topBtns = new WrapPanel();
-            CheckBox directModeChk = new CheckBox
-            {
-                Content = "HTTPS directo",
-                ToolTip = "Forzar la descarga del instalador oficial por HTTPS en lugar de utilizar WinGet",
-                Foreground = TextPrimary,
-                IsChecked = _preferDirectHttpsDownload,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 12, 0)
-            };
-            directModeChk.Click += (s, e) => _preferDirectHttpsDownload = directModeChk.IsChecked == true;
-            topBtns.Children.Add(directModeChk);
+            // Encabezado unificado con MaterialCard + bisel metálico MaterialEdge (título, Actualizar todo, buscador y categorías con contador)
+            Border headerCard = CreateCardContainer();
+            headerCard.Padding = new Thickness(20, 18, 20, 14);
+            headerCard.Margin = new Thickness(0, 0, 0, 14);
+            StackPanel headerBody = new StackPanel();
 
+            DockPanel titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
             Button upgradeAllBtn = CreateStyledButton("Actualizar todo", false);
-            upgradeAllBtn.ToolTip = "Actualizar todas las aplicaciones mediante WinGet";
-            upgradeAllBtn.Margin = new Thickness(0, 0, 8, 0);
+            _upgradeAllButton = upgradeAllBtn;
+            upgradeAllBtn.IsEnabled = _sessionAccount == null;
+            ToolTipService.SetShowOnDisabled(upgradeAllBtn, true);
+            upgradeAllBtn.ToolTip = _sessionAccount == null ? "Actualizar todas las aplicaciones mediante WinGet" : CrossAccountUpgradeWarning;
+            upgradeAllBtn.VerticalAlignment = VerticalAlignment.Center;
             upgradeAllBtn.Click += async (s, e) => await RunUiActionAsync("software-batch", upgradeAllBtn, () => UpgradeAllAppsAsync());
-            topBtns.Children.Add(upgradeAllBtn);
+            DockPanel.SetDock(upgradeAllBtn, Dock.Right);
+            titleRow.Children.Add(upgradeAllBtn);
 
-            Button installSelectedBtn = CreateStyledButton("Instalar seleccionadas (" + _selectedApps.Count + ")", true);
-            _installSelectedButton = installSelectedBtn;
-            installSelectedBtn.Click += async (s, e) => await RunUiActionAsync("software-batch", installSelectedBtn, () => InstallSelectedAppsBatchAsync());
-            topBtns.Children.Add(installSelectedBtn);
+            StackPanel headingStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            headingStack.Children.Add(new TextBlock
+            {
+                Text = "Instalador de software",
+                Foreground = TextPrimary,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 24,
+                LineHeight = 30,
+                TextWrapping = TextWrapping.Wrap
+            });
+            headingStack.Children.Add(new TextBlock
+            {
+                Text = "Modo automático · WinGet y respaldo HTTPS oficial",
+                Foreground = TextSecondary,
+                FontSize = 12.5,
+                Margin = new Thickness(0, 4, 0, 0),
+                TextWrapping = TextWrapping.Wrap
+            });
+            titleRow.Children.Add(headingStack);
+            headerBody.Children.Add(titleRow);
 
-            root.Children.Add(BuildStartupCard());
+            AdaptiveCardGrid grid = new AdaptiveCardGrid { Columns = 3 };
+            var appEntries = new List<Tuple<UIElement, string, string>>();
+            string[] appSearchFields = new[] { "name", "description", "wingetId", "publisher", "category", "tags", "workloads" };
+            foreach (var item in _apps)
+            {
+                UIElement card = BuildAppCard(item);
+                if (_pageCardBudget-- > 0) grid.Children.Add(card);
+                else _deferredCards.Enqueue(new KeyValuePair<Panel, UIElement>(grid, card));
+                string catName = GetStr(item, "category");
+                string searchable = string.Join(" ", appSearchFields.Select(f => SearchableFieldText(item, f)));
+                appEntries.Add(Tuple.Create(card, catName, searchable));
+            }
+            var empty = CreateBanner("Sin resultados", "Prueba otro nombre o categoría.");
+            Action applyFilter = () =>
+            {
+                string query = _appSearchText ?? "";
+                int visibleCount = 0;
+                foreach (var entry in appEntries)
+                {
+                    bool catMatch = _appCategoryScope == "Todas" || string.Equals(entry.Item2, _appCategoryScope, StringComparison.OrdinalIgnoreCase);
+                    bool queryMatch = query.Length == 0 || entry.Item3.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool show = catMatch && queryMatch;
+                    entry.Item1.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                    if (show) visibleCount++;
+                }
+                empty.Visibility = visibleCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+            };
 
-            root.Children.Add(CreateBanner(
-                "Instalador de software",
-                "Selecciona aplicaciones y despliega sus instaladores mediante WinGet o descarga HTTPS directa.",
-                topBtns
-            ));
+            headerBody.Children.Add(CreateSectionSearch(_appSearchText, value => { _appSearchText = value; applyFilter(); }));
 
-            WrapPanel catBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 14) };
+            WrapPanel catBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+            var catButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+            Action syncCatButtons = () =>
+            {
+                foreach (var kv in catButtons)
+                {
+                    bool active = string.Equals(kv.Key, _appCategoryScope, StringComparison.OrdinalIgnoreCase);
+                    kv.Value.Foreground = active ? SilverButtonText : TextPrimary;
+                    kv.Value.SetResourceReference(Control.BackgroundProperty, active ? "MaterialSilver" : "MaterialButtonSurface");
+                }
+            };
             foreach (string cat in _appCategories)
             {
                 string cCopy = cat;
-                AddFilterButton(catBar, cCopy, _appCategoryScope == cCopy, () =>
+                int catCount = cCopy == "Todas"
+                    ? _apps.Count
+                    : _apps.Count(a => string.Equals(GetStr(a, "category"), cCopy, StringComparison.OrdinalIgnoreCase));
+                Button catBtn = CreateStyledButton(cCopy + " · " + catCount, _appCategoryScope == cCopy);
+                catBtn.Margin = new Thickness(0, 0, 8, 6);
+                catBtn.Click += (s, e) =>
                 {
+                    if (string.Equals(_appCategoryScope, cCopy, StringComparison.OrdinalIgnoreCase)) return;
                     _appCategoryScope = cCopy;
-                    RenderCurrentTab();
-                });
+                    syncCatButtons();
+                    applyFilter();
+                };
+                catButtons[cCopy] = catBtn;
+                catBar.Children.Add(catBtn);
             }
-            AdaptiveCardGrid grid = new AdaptiveCardGrid { Columns = 3 };
-            var filter = CreateCardFilter(grid, _apps.Where(a => _appCategoryScope == "Todas" || GetStr(a, "category") == _appCategoryScope), BuildAppCard, "name", "description", "wingetId");
-            var empty = CreateBanner("Sin resultados", "Prueba otro nombre o categoría de software.");
-            Action<string> applyFilter = query => empty.Visibility = filter(query) == 0 ? Visibility.Visible : Visibility.Collapsed;
-            var filterCard = CreateCardContainer();
-            filterCard.Margin = new Thickness(0, 0, 0, 14);
-            var filterBody = new StackPanel();
-            filterBody.Children.Add(new TextBlock { Text = "Buscar y filtrar aplicaciones", Foreground = TextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
-            filterBody.Children.Add(CreateSectionSearch(_appSearchText, value => { _appSearchText = value; applyFilter(value); }));
-            filterBody.Children.Add(catBar);
-            filterCard.Child = filterBody;
-            root.Children.Add(filterCard);
-            applyFilter(_appSearchText);
+            headerBody.Children.Add(catBar);
+            headerCard.Child = headerBody;
+            root.Children.Add(headerCard);
+
+            // Barra contextual de lote (MaterialCard con bisel metálico: solo aparece al seleccionar apps o durante una operación activa)
+            Border batchBar = CreateCardContainer();
+            batchBar.Padding = new Thickness(16, 10, 16, 10);
+            batchBar.Margin = new Thickness(0, 0, 0, 14);
+            _softwareBatchBar = batchBar;
+
+            DockPanel batchDock = new DockPanel();
+            WrapPanel batchActions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+
+            Button clearSelBtn = CreateStyledButton("Limpiar", false);
+            clearSelBtn.Padding = new Thickness(12, 6, 12, 6);
+            clearSelBtn.Margin = new Thickness(0, 0, 8, 0);
+            clearSelBtn.ToolTip = "Quitar la selección de todas las aplicaciones";
+            clearSelBtn.Click += (s, e) =>
+            {
+                var prev = _selectedApps.ToList();
+                _selectedApps.Clear();
+                SyncAppSelectionVisuals(prev);
+            };
+            _clearSoftwareSelectionButton = clearSelBtn;
+            batchActions.Children.Add(clearSelBtn);
+
+            Button installSelectedBtn = CreateStyledButton("Instalar (" + _selectedApps.Count + ")", true);
+            installSelectedBtn.Padding = new Thickness(14, 6, 14, 6);
+            installSelectedBtn.ToolTip = "Instalar o actualizar las aplicaciones seleccionadas (automático: WinGet con respaldo HTTPS oficial)";
+            _installSelectedButton = installSelectedBtn;
+            installSelectedBtn.Click += async (s, e) => await RunUiActionAsync("software-batch", installSelectedBtn, () => InstallSelectedAppsBatchAsync());
+            batchActions.Children.Add(installSelectedBtn);
+
+            Button cancelSoftwareBtn = CreateStyledButton(_softwareInstallerRunning ? "Instalador en curso…" : "Cancelar", false);
+            cancelSoftwareBtn.Padding = new Thickness(12, 6, 12, 6);
+            cancelSoftwareBtn.ToolTip = _softwareInstallerRunning ? "No se puede cancelar mientras se ejecuta el instalador" : "Cancelar la descarga o instalación de software en curso";
+            cancelSoftwareBtn.Margin = new Thickness(8, 0, 0, 0);
+            cancelSoftwareBtn.Visibility = _softwareCancel != null ? Visibility.Visible : Visibility.Collapsed;
+            cancelSoftwareBtn.IsEnabled = _softwareCancel != null && !_softwareInstallerRunning && !_softwareCancel.IsCancellationRequested;
+            cancelSoftwareBtn.Click += (s, e) => CancelSoftwareOperation();
+            _cancelSoftwareButton = cancelSoftwareBtn;
+            batchActions.Children.Add(cancelSoftwareBtn);
+
+            DockPanel.SetDock(batchActions, Dock.Right);
+            batchDock.Children.Add(batchActions);
+
+            TextBlock batchSummary = new TextBlock
+            {
+                Foreground = TextPrimary,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _softwareBatchSummary = batchSummary;
+            batchDock.Children.Add(batchSummary);
+            batchBar.Child = batchDock;
+            UpdateSoftwareBatchBar();
+            root.Children.Add(batchBar);
+
+            applyFilter();
             root.Children.Add(empty);
             root.Children.Add(grid);
+            var startup = new Expander { Header = "Programas de inicio", Foreground = TextPrimary, FontSize = 14, FontWeight = FontWeights.SemiBold, IsExpanded = _startupExpanded };
+            if (_startupExpanded) startup.Content = BuildStartupEntries();
+            startup.Expanded += (s, e) =>
+            {
+                _startupExpanded = true;
+                if (startup.Content == null) startup.Content = BuildStartupEntries();
+            };
+            startup.Collapsed += (s, e) => _startupExpanded = false;
+            var startupCard = CreateCardContainer();
+            startupCard.Margin = new Thickness(0, 8, 0, 0);
+            startupCard.Child = startup;
+            root.Children.Add(startupCard);
             return root;
         }
 
         private static Dictionary<string, ImageSource> _iconCache = new Dictionary<string, ImageSource>();
+        private static string[] _embeddedResourceNames;
+        private static readonly SolidColorBrush IconTileBgDark = CreateFrozenBrush(26, 32, 44);
+        private static readonly SolidColorBrush SilverButtonText = CreateFrozenBrush(24, 34, 50);
+        private static readonly SolidColorBrush IconTileBgLight = CreateFrozenBrush(244, 246, 249);
+        private static readonly SolidColorBrush IconTileBorderDark = CreateFrozenBrush(46, 54, 70);
+        private static readonly SolidColorBrush IconTileBorderLight = CreateFrozenBrush(222, 228, 238);
+        private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+        {
+            var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+            brush.Freeze();
+            return brush;
+        }
 
         // Only the icons embedded in the executable: nothing is read from writable folders or downloaded.
         private ImageSource GetAppIconSource(Dictionary<string, object> a)
@@ -7499,8 +10372,9 @@ $inventory = @(
             string id = GetStr(a, "id");
             if (string.IsNullOrEmpty(id)) return null;
 
-            if (_iconCache.ContainsKey(id) && _iconCache[id] != null)
-                return _iconCache[id];
+            ImageSource cached;
+            if (_iconCache.TryGetValue(id, out cached) && cached != null)
+                return cached;
 
             string iconName = GetStr(a, "icon");
             if (string.IsNullOrEmpty(iconName)) iconName = id + ".png";
@@ -7509,7 +10383,8 @@ $inventory = @(
             try
             {
                 var asm = Assembly.GetExecutingAssembly();
-                foreach (string name in asm.GetManifestResourceNames())
+                if (_embeddedResourceNames == null) _embeddedResourceNames = asm.GetManifestResourceNames();
+                foreach (string name in _embeddedResourceNames)
                 {
                     if (name.EndsWith(iconName, StringComparison.OrdinalIgnoreCase) ||
                         name.EndsWith(id + ".png", StringComparison.OrdinalIgnoreCase))
@@ -7520,6 +10395,7 @@ $inventory = @(
                             {
                                 var bi = new BitmapImage();
                                 bi.BeginInit();
+                                bi.DecodePixelWidth = 64;
                                 bi.CacheOption = BitmapCacheOption.OnLoad;
                                 bi.StreamSource = stream;
                                 bi.EndInit();
@@ -7539,27 +10415,43 @@ $inventory = @(
         private UIElement BuildAppCard(Dictionary<string, object> a)
         {
             string id = GetStr(a, "id");
+            string appName = GetStr(a, "name");
+            string pub = GetStr(a, "publisher");
+            string desc = GetStr(a, "description");
+            string wgId = GetStr(a, "wingetId");
             bool isSelected = _selectedApps.Contains(id);
             bool isInstalled = _installedApps.ContainsKey(id) && GetBool(_installedApps[id], "installed");
             string ver = isInstalled ? GetStr(_installedApps[id], "version") : "";
+            bool wingetOnly = string.IsNullOrWhiteSpace(GetStr(a, "fallbackUrl"));
 
             Border card = CreateCardContainer();
             card.Tag = id;
-            card.Margin = new Thickness(0, 0, 12, 12);
+            card.Padding = new Thickness(14, 12, 14, 12);
+            card.Margin = new Thickness(0, 0, 10, 10);
             if (isSelected) card.BorderBrush = AccentBrush;
             else if (isInstalled) card.BorderBrush = RiskLowText;
 
+            // Detalles completos en tooltip para mantener la tarjeta limpia y minimalista
+            List<string> tipLines = new List<string>();
+            if (!string.IsNullOrWhiteSpace(desc)) tipLines.Add(desc);
+            string metaTip = string.Join(" · ", new[] { pub, wgId }.Where(x => !string.IsNullOrWhiteSpace(x)));
+            if (!string.IsNullOrWhiteSpace(metaTip)) tipLines.Add(metaTip);
+            if (tipLines.Count > 0) card.ToolTip = string.Join("\n", tipLines);
+
             StackPanel sp = new StackPanel();
 
-            // Header con Checkbox a la derecha y Marca (Icono + Títulos) a la izquierda
-            DockPanel header = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            // Header compacto: Icono + Nombre (+ badges solo si aplica) a la izquierda, Checkbox a la derecha
+            DockPanel header = new DockPanel();
             CheckBox chk = new CheckBox
             {
                 IsChecked = isSelected,
-                VerticalAlignment = VerticalAlignment.Top,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0),
                 Cursor = Cursors.Hand
             };
-            System.Windows.Automation.AutomationProperties.SetName(chk, "Seleccionar " + GetStr(a, "name"));
+            System.Windows.Automation.AutomationProperties.SetName(chk, "Seleccionar " + appName);
+            _appCheckboxes[id] = chk;
+            _appCards[id] = card;
             chk.Click += (s, e) =>
             {
                 if (chk.IsChecked == true) _selectedApps.Add(id);
@@ -7567,43 +10459,40 @@ $inventory = @(
                 if (chk.IsChecked == true) card.BorderBrush = AccentBrush;
                 else if (isInstalled) card.BorderBrush = RiskLowText;
                 else card.SetResourceReference(Border.BorderBrushProperty, "MaterialEdge");
-                if (_installSelectedButton != null) _installSelectedButton.Content = "Instalar seleccionadas (" + _selectedApps.Count + ")";
+                UpdateSoftwareBatchBar();
             };
             DockPanel.SetDock(chk, Dock.Right);
             header.Children.Add(chk);
 
-            // Contenedor Encuadrado de Icono (Estilo Windows 11 Fluent)
             Border iconContainer = new Border
             {
-                Width = 46,
-                Height = 46,
-                CornerRadius = new CornerRadius(10),
-                Background = _isDark ? new SolidColorBrush(Color.FromRgb(26, 32, 44)) : new SolidColorBrush(Color.FromRgb(244, 246, 249)),
-                BorderBrush = _isDark ? new SolidColorBrush(Color.FromRgb(46, 54, 70)) : new SolidColorBrush(Color.FromRgb(222, 228, 238)),
+                Width = 40,
+                Height = 40,
+                CornerRadius = new CornerRadius(9),
+                Background = _isDark ? IconTileBgDark : IconTileBgLight,
+                BorderBrush = _isDark ? IconTileBorderDark : IconTileBorderLight,
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 12, 0),
+                Margin = new Thickness(0, 0, 10, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
 
             Grid iconGrid = new Grid();
             Image img = new Image
             {
-                Width = 34,
-                Height = 34,
+                Width = 28,
+                Height = 28,
                 Stretch = Stretch.Uniform,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-            RenderOptions.SetEdgeMode(img, EdgeMode.Aliased);
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Linear);
 
-            // Monograma con inicial en caso de estar cargando
-            string initial = (GetStr(a, "name") + " ").Substring(0, 1).ToUpperInvariant();
+            string initial = (appName + " ").Substring(0, 1).ToUpperInvariant();
             TextBlock fallbackInitial = new TextBlock
             {
                 Text = initial,
                 FontWeight = FontWeights.Bold,
-                FontSize = 18,
+                FontSize = 16,
                 Foreground = CyberCyanBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -7614,17 +10503,9 @@ $inventory = @(
             iconContainer.Child = iconGrid;
 
             ImageSource src = GetAppIconSource(a);
+            if (src != null) img.Source = src;
+            else fallbackInitial.Visibility = Visibility.Visible;
 
-            if (src != null)
-            {
-                img.Source = src;
-            }
-            else
-            {
-                fallbackInitial.Visibility = Visibility.Visible;
-            }
-
-            // Stack de Marca (Icono + Títulos)
             Grid brandStack = new Grid();
             brandStack.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             brandStack.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -7633,30 +10514,55 @@ $inventory = @(
             StackPanel titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleStack.Children.Add(new TextBlock
             {
-                Text = GetStr(a, "category") + (isInstalled ? "  •  ✓ INSTALADO (" + ver + ")" : ""),
-                Foreground = isInstalled ? RiskLowText : CyberCyanBrush,
-                FontSize = 9.8,
-                FontWeight = FontWeights.Bold
-            });
-            titleStack.Children.Add(new TextBlock
-            {
-                Text = GetStr(a, "name"),
+                Text = appName,
                 Foreground = TextPrimary,
-                FontSize = 13.5,
-                FontWeight = FontWeights.Bold,
-                Margin = new Thickness(0, 1, 0, 0),
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
                 TextWrapping = TextWrapping.Wrap
             });
-            string pub = GetStr(a, "publisher");
-            if (!string.IsNullOrEmpty(pub))
+
+            if (isInstalled || wingetOnly)
             {
-                titleStack.Children.Add(new TextBlock
+                WrapPanel badges = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+                if (isInstalled)
                 {
-                    Text = pub,
-                    Foreground = TextSecondary,
-                    FontSize = 10.5,
-                    Margin = new Thickness(0, 1, 0, 0)
-                });
+                    badges.Children.Add(new Border
+                    {
+                        Background = RiskLowBg,
+                        BorderBrush = RiskLowText,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(5, 1, 5, 1),
+                        Margin = new Thickness(0, 0, 6, 0),
+                        Child = new TextBlock
+                        {
+                            Text = string.IsNullOrWhiteSpace(ver) ? "✓ Instalado" : "✓ " + ver,
+                            Foreground = RiskLowText,
+                            FontSize = 9.5,
+                            FontWeight = FontWeights.SemiBold
+                        }
+                    });
+                }
+                if (wingetOnly)
+                {
+                    badges.Children.Add(new Border
+                    {
+                        Background = RiskMedBg,
+                        BorderBrush = RiskMedText,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(5, 1, 5, 1),
+                        ToolTip = "Se instala automáticamente mediante WinGet.",
+                        Child = new TextBlock
+                        {
+                            Text = "Solo WinGet",
+                            Foreground = RiskMedText,
+                            FontSize = 9.5,
+                            FontWeight = FontWeights.SemiBold
+                        }
+                    });
+                }
+                titleStack.Children.Add(badges);
             }
 
             brandStack.Children.Add(titleStack);
@@ -7664,39 +10570,94 @@ $inventory = @(
             header.Children.Add(brandStack);
             sp.Children.Add(header);
 
-            sp.Children.Add(new TextBlock
+            Button workloadBtn = null;
+            var workloads = a.ContainsKey("workloads") ? ConvertToDictList(a["workloads"]) : new List<Dictionary<string, object>>();
+            if (workloads.Count > 0)
             {
-                Text = GetStr(a, "description"),
-                Foreground = TextSecondary,
-                FontSize = 11.5,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 2, 0, 10),
-                TextTrimming = TextTrimming.None
-            });
+                HashSet<string> chosenSet;
+                if (!_selectedWorkloads.TryGetValue(id, out chosenSet) || chosenSet == null)
+                {
+                    chosenSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _selectedWorkloads[id] = chosenSet;
+                }
+                bool drawerOpen = _workloadDrawersOpen.Contains(id);
+                Func<string> toggleLabel = () =>
+                {
+                    int n = FilterAllowedWorkloads(a, chosenSet).Count;
+                    return "Motores (" + (n > 0 ? n.ToString() : "básico") + ") " + (drawerOpen ? "▴" : "▾");
+                };
+                workloadBtn = CreateStyledButton(toggleLabel(), false);
+                workloadBtn.Padding = new Thickness(10, 4, 10, 4);
+                workloadBtn.FontSize = 11;
+                workloadBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                workloadBtn.VerticalAlignment = VerticalAlignment.Center;
+                workloadBtn.ToolTip = "Seleccionar cargas de trabajo / motores de Visual Studio";
+                System.Windows.Automation.AutomationProperties.SetName(workloadBtn, "Motores de " + appName);
 
-            DockPanel footer = new DockPanel();
+                StackPanel workloadList = new StackPanel
+                {
+                    Visibility = drawerOpen ? Visibility.Visible : Visibility.Collapsed,
+                    Margin = new Thickness(2, 8, 0, 2)
+                };
+                foreach (var w in workloads)
+                {
+                    string wId = GetStr(w, "id");
+                    string wLabel = GetStr(w, "label");
+                    string wDetail = GetStr(w, "detail");
+                    CheckBox wChk = new CheckBox
+                    {
+                        IsChecked = chosenSet.Contains(wId),
+                        Foreground = TextPrimary,
+                        FontSize = 11,
+                        Margin = new Thickness(0, 2, 0, 2),
+                        Cursor = Cursors.Hand,
+                        Tag = wId,
+                        ToolTip = string.IsNullOrEmpty(wDetail) ? wLabel : wDetail,
+                        Content = new TextBlock
+                        {
+                            Text = wLabel,
+                            TextWrapping = TextWrapping.Wrap,
+                            FontSize = 11,
+                            Foreground = TextSecondary
+                        }
+                    };
+                    wChk.Click += (s, e) =>
+                    {
+                        if (wChk.IsChecked == true) chosenSet.Add(wId);
+                        else chosenSet.Remove(wId);
+                        workloadBtn.Content = toggleLabel();
+                    };
+                    workloadList.Children.Add(wChk);
+                }
+                workloadBtn.Click += (s, e) =>
+                {
+                    drawerOpen = !drawerOpen;
+                    if (drawerOpen) _workloadDrawersOpen.Add(id);
+                    else _workloadDrawersOpen.Remove(id);
+                    workloadList.Visibility = drawerOpen ? Visibility.Visible : Visibility.Collapsed;
+                    workloadBtn.Content = toggleLabel();
+                    AdaptiveCardGrid.SetExpanded(card, drawerOpen);
+                };
+                sp.Children.Add(workloadList);
+                if (drawerOpen) AdaptiveCardGrid.SetExpanded(card, true);
+            }
+
+            DockPanel footer = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 10, 0, 0) };
             Button singleBtn = CreateStyledButton(isInstalled ? "Actualizar" : "Instalar", false);
-            singleBtn.Padding = new Thickness(9, 4, 9, 4);
-            singleBtn.Click += async (s, e) =>
-            {
-                if (!singleBtn.IsEnabled) return;
-                singleBtn.IsEnabled = false;
-                try { await InstallSingleAppAsync(a); }
-                finally { singleBtn.IsEnabled = true; }
-            };
+            singleBtn.Padding = new Thickness(12, 4, 12, 4);
+            singleBtn.FontSize = 11.5;
+            singleBtn.IsEnabled = _softwareCancel == null;
+            _appInstallButtons.Add(singleBtn);
+            singleBtn.Click += async (s, e) => await RunUiActionAsync("software-batch", singleBtn, () => InstallSingleAppAsync(a));
             DockPanel.SetDock(singleBtn, Dock.Right);
             footer.Children.Add(singleBtn);
 
-            footer.Children.Add(new TextBlock
+            if (workloadBtn != null)
             {
-                Text = GetStr(a, "wingetId"),
-                Foreground = TextSecondary,
-                FontFamily = new FontFamily("Consolas"),
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = GetStr(a, "wingetId"),
-                TextTrimming = TextTrimming.CharacterEllipsis
-            });
+                DockPanel.SetDock(workloadBtn, Dock.Left);
+                footer.Children.Add(workloadBtn);
+            }
+
             var cardLayout = new Grid();
             cardLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             cardLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -7721,9 +10682,52 @@ $inventory = @(
             return line;
         }
 
+        private Action CaptureMonitorControls()
+        {
+            var rows = _activityLogRows;
+            var scroll = _activityLogScroll;
+            var empty = _activityLogEmpty;
+            var operations = _activityOpsPanel;
+            var summary = _activitySummary;
+            var processes = _monitorProcessPanel;
+            var title = _monitorProcessTitle;
+            return () =>
+            {
+                _activityLogRows = rows; _activityLogScroll = scroll; _activityLogEmpty = empty;
+                _activityOpsPanel = operations; _activitySummary = summary;
+                _monitorProcessPanel = processes; _monitorProcessTitle = title;
+                RefreshLogRows();
+                RefreshActivityUi();
+                RebuildProcessList();
+            };
+        }
+
+        private static class LogTemplates
+        {
+            internal static readonly ItemsPanelTemplate Panel;
+            internal static readonly ControlTemplate Scroll;
+            internal static readonly DataTemplate Row;
+
+            static LogTemplates()
+            {
+                var source = (ItemsControl)System.Windows.Markup.XamlReader.Parse(@"
+                <ItemsControl xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel Margin='0,0,8,0'/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                    <ItemsControl.Template><ControlTemplate TargetType='ItemsControl'>
+                        <ScrollViewer x:Name='Scroll' Background='Transparent' PanningMode='VerticalOnly' CanContentScroll='True' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled' Focusable='False'><ItemsPresenter/></ScrollViewer>
+                    </ControlTemplate></ItemsControl.Template>
+                    <ItemsControl.ItemTemplate><DataTemplate>
+                        <TextBlock TextWrapping='Wrap' FontSize='12.5' Margin='0,0,0,5' Foreground='{Binding Text}'><Run Text='{Binding Time, Mode=OneWay}' FontFamily='Consolas' FontSize='11.5' Foreground='{Binding Muted}'/><Run Text='   •  ' FontWeight='Bold' FontSize='14' Foreground='{Binding Dot}'/><Run Text='{Binding Source, Mode=OneWay}' FontWeight='SemiBold' FontSize='11.5' Foreground='{Binding Muted}'/><Run Text='   '/><Run Text='{Binding Message, Mode=OneWay}'/></TextBlock>
+                    </DataTemplate></ItemsControl.ItemTemplate>
+                </ItemsControl>");
+                Panel = source.ItemsPanel; Panel.Seal();
+                Scroll = source.Template; Scroll.Seal();
+                Row = source.ItemTemplate; Row.Seal();
+            }
+        }
+
         private UIElement BuildMonitorView()
         {
-            _monitorProcessMemoryLabels.Clear();
             StackPanel root = new StackPanel();
 
             // 1. CABECERA COMPACTA
@@ -7772,24 +10776,29 @@ $inventory = @(
             foreach (var option in new[] { new[] { "all", "Todo" }, new[] { "problems", "Errores y avisos" }, new[] { "Optimización", "Optimizaciones" }, new[] { "Instalación", "Instalaciones" }, new[] { "Sistema", "Sistema" }, new[] { "Seguridad", "Seguridad" } })
             {
                 string key = option[0];
-                AddFilterButton(filters, option[1], _activityFilter == key, () => { _activityFilter = key; RenderCurrentTab(); });
+                var filter = CreateStyledButton(option[1], _activityFilter == key);
+                filter.Margin = new Thickness(0, 0, 8, 6);
+                filter.Click += (s, e) =>
+                {
+                    _activityFilter = key;
+                    foreach (Button button in filters.Children)
+                    {
+                        button.Foreground = button == filter ? SilverButtonText : TextPrimary;
+                        button.SetResourceReference(Control.BackgroundProperty, button == filter ? "MaterialSilver" : "MaterialButtonSurface");
+                    }
+                    RefreshLogRows();
+                };
+                filters.Children.Add(filter);
             }
             logStack.Children.Add(filters);
 
             var logSurface = new Border { Background = BgApp, BorderBrush = BorderSubtle, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14, 12, 6, 12) };
             var logGrid = new Grid();
             // Virtualized: only the ~15 visible lines are laid out and drawn, however long the log is.
-            _activityLogRows = (ItemsControl)System.Windows.Markup.XamlReader.Parse(@"
-                <ItemsControl xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
-                    Height='320' VirtualizingStackPanel.IsVirtualizing='True' VirtualizingStackPanel.VirtualizationMode='Recycling' ScrollViewer.CanContentScroll='True'>
-                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel Margin='0,0,8,0'/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-                    <ItemsControl.Template><ControlTemplate TargetType='ItemsControl'>
-                        <ScrollViewer x:Name='Scroll' Background='Transparent' PanningMode='VerticalOnly' CanContentScroll='True' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled' Focusable='False'><ItemsPresenter/></ScrollViewer>
-                    </ControlTemplate></ItemsControl.Template>
-                    <ItemsControl.ItemTemplate><DataTemplate>
-                        <TextBlock TextWrapping='Wrap' FontSize='12.5' Margin='0,0,0,5' Foreground='{Binding Text}'><Run Text='{Binding Time, Mode=OneWay}' FontFamily='Consolas' FontSize='11.5' Foreground='{Binding Muted}'/><Run Text='   •  ' FontWeight='Bold' FontSize='14' Foreground='{Binding Dot}'/><Run Text='{Binding Source, Mode=OneWay}' FontWeight='SemiBold' FontSize='11.5' Foreground='{Binding Muted}'/><Run Text='   '/><Run Text='{Binding Message, Mode=OneWay}'/></TextBlock>
-                    </DataTemplate></ItemsControl.ItemTemplate>
-                </ItemsControl>");
+            _activityLogRows = new ItemsControl { MaxHeight = 320, ItemsPanel = LogTemplates.Panel, Template = LogTemplates.Scroll, ItemTemplate = LogTemplates.Row };
+            VirtualizingStackPanel.SetIsVirtualizing(_activityLogRows, true);
+            VirtualizingStackPanel.SetVirtualizationMode(_activityLogRows, VirtualizationMode.Recycling);
+            ScrollViewer.SetCanContentScroll(_activityLogRows, true);
             _activityLogRows.ItemsSource = _activityRows;
             _activityLogRows.ApplyTemplate();
             _activityLogScroll = (ScrollViewer)_activityLogRows.Template.FindName("Scroll", _activityLogRows);
@@ -7927,41 +10936,52 @@ $inventory = @(
             StackPanel root = new StackPanel();
             root.Children.Add(CreateBanner(
                 "Seguridad y recuperación",
-                "Puntos de restauración mediante la API nativa de Windows (SRSetRestorePointW) y mantenimiento oficial sin scripts externos."
+                "Protege el sistema antes de hacer cambios y elige cómo recuperarlo si surge un problema."
             ));
 
-            AdaptiveCardGrid grid = new AdaptiveCardGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 14) };
-
             Border rpCard = CreateCardContainer();
-            rpCard.Margin = new Thickness(0, 0, 12, 0);
+            rpCard.Margin = new Thickness(0, 0, 0, 14);
             StackPanel rpStack = new StackPanel();
-            rpStack.Children.Add(new TextBlock { Text = "Protección Automática y Puntos de Restauración", Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 14, TextWrapping = TextWrapping.Wrap });
-            rpStack.Children.Add(new TextBlock { Text = "Blackwall no cambia el sistema sin un punto de restauración que Windows siga teniendo; si se borra, pide uno nuevo.", Foreground = TextSecondary, FontSize = 12.3, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 10) });
+            rpStack.Children.Add(new TextBlock { Text = "Protección del sistema", Foreground = TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 18 });
+            rpStack.Children.Add(new TextBlock { Text = "Blackwall comprueba el punto de restauración antes de aplicar cambios al sistema y pide uno nuevo si el anterior se borró.", Foreground = TextSecondary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 10) });
             bool pointGone = _restorePointRecord != null && _restorePointStatus == "deleted";
+            bool verified = _restorePointRecord != null && _restorePointStatus == "ok";
             rpStack.Children.Add(new TextBlock
             {
-                Text = _restorePointRecord == null ? "Punto verificado: ninguno todavía (se pedirá antes del primer cambio)" : pointGone ? "⚠ El punto " + RestorePointSummary() + " ya no está en Windows: crea uno nuevo" : "Punto verificado: " + RestorePointSummary(),
-                Foreground = pointGone ? RiskHighText : _restorePointRecord == null ? TextSecondary : RiskLowText,
+                Text = _restorePointRecord == null ? "Punto verificado: ninguno todavía (se pedirá antes del primer cambio)" : pointGone ? "⚠ El punto " + RestorePointSummary() + " ya no está en Windows: crea uno nuevo" : (verified ? "Punto verificado: " : "Punto sin verificar: ") + RestorePointSummary(),
+                Foreground = pointGone ? RiskHighText : verified ? RiskLowText : TextSecondary,
                 FontSize = 12.3, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
             });
 
-            WrapPanel rpBtns = new WrapPanel();
-            Button createRpBtn = CreateStyledButton("Crear Punto de Restauración Ahora", true);
-            createRpBtn.Margin = new Thickness(0, 0, 8, 8);
+            Button createRpBtn = CreateStyledButton("Crear punto de restauración", true);
+            createRpBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            createRpBtn.FontSize = 14;
+            createRpBtn.Padding = new Thickness(18, 10, 18, 10);
+            createRpBtn.ToolTip = "Crea un punto de restauración mediante la API de Windows SRSetRestorePointW.";
             createRpBtn.Click += async (s, e) => await RunUiActionAsync("restore", createRpBtn, () => CreateRestorePointNowAsync());
-            rpBtns.Children.Add(createRpBtn);
-
-            Button rstruiBtn = CreateStyledButton("Abrir rstrui.exe", false);
-            rstruiBtn.Margin = new Thickness(0, 0, 8, 8);
-            rstruiBtn.Click += (s, e) => { try { Process.Start(SystemToolPath("rstrui.exe")); } catch (System.ComponentModel.Win32Exception ex) { AppendLog("No se pudo abrir Restaurar sistema: " + ex.Message, "WARN"); } };
-            rpBtns.Children.Add(rstruiBtn);
-            rpStack.Children.Add(rpBtns);
+            rpStack.Children.Add(createRpBtn);
             rpCard.Child = rpStack;
-            grid.Children.Add(rpCard);
+            root.Children.Add(rpCard);
+
+            Border restoreCard = CreateCardContainer();
+            restoreCard.Margin = new Thickness(0, 0, 0, 14);
+            var restoreStack = new StackPanel();
+            restoreStack.Children.Add(new TextBlock { Text = "Restaurar Windows o el registro", Foreground = TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 16 });
+            restoreStack.Children.Add(new TextBlock { Text = "Restaurar sistema de Windows usa un punto para recuperar archivos del sistema, controladores, programas instalados y configuración. Los archivos personales se conservan.", Foreground = TextSecondary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 10) });
+            Button rstruiBtn = CreateStyledButton("Restaurar sistema", false);
+            rstruiBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            rstruiBtn.Click += (s, e) => { try { Process.Start(SystemToolPath("rstrui.exe")); } catch (System.ComponentModel.Win32Exception ex) { AppendLog("No se pudo abrir Restaurar sistema: " + ex.Message, "WARN"); } };
+            restoreStack.Children.Add(rstruiBtn);
+            restoreStack.Children.Add(new TextBlock { Text = "Copia del registro", Foreground = TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 13, Margin = new Thickness(0, 12, 0, 4) });
+            restoreStack.Children.Add(new TextBlock { Text = "Si guardaste un archivo .reg, impórtalo desde el Editor del Registro de Windows. Windows combina las claves y valores del archivo con el registro actual.", Foreground = TextSecondary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap });
+            restoreCard.Child = restoreStack;
+            root.Children.Add(restoreCard);
+            root.Children.Add(BuildChangesCard());
 
             Border repairCard = CreateCardContainer();
+            repairCard.Margin = new Thickness(0, 0, 0, 14);
             StackPanel repStack = new StackPanel();
-            repStack.Children.Add(new TextBlock { Text = "Reparación de Imagen de Windows (SFC, DISM y Red)", Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 14, TextWrapping = TextWrapping.Wrap });
+            repStack.Children.Add(new TextBlock { Text = "Diagnóstico y mantenimiento", Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 14, TextWrapping = TextWrapping.Wrap });
             repStack.Children.Add(new TextBlock { Text = "Invoca directamente las herramientas nativas de mantenimiento de Microsoft.", Foreground = TextSecondary, FontSize = 12.3, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 12) });
 
             WrapPanel repBtns = new WrapPanel();
@@ -7997,9 +11017,7 @@ $inventory = @(
 
             repStack.Children.Add(repBtns);
             repairCard.Child = repStack;
-            grid.Children.Add(repairCard);
-            root.Children.Add(grid);
-            root.Children.Add(BuildChangesCard());
+            root.Children.Add(repairCard);
 
             Border listCard = CreateCardContainer();
             StackPanel listStack = new StackPanel();
@@ -8016,7 +11034,7 @@ $inventory = @(
             {
                 listStack.Children.Add(new TextBlock
                 {
-                    Text = "Haz clic en 'Crear Punto de Restauración Ahora' (en modo Administrador) para registrar un punto de control inmediato.",
+                    Text = "Windows aún no muestra puntos de restauración disponibles.",
                     Foreground = TextSecondary,
                     FontSize = 12.3,
                     TextWrapping = TextWrapping.Wrap
@@ -8047,12 +11065,12 @@ $inventory = @(
             Border card = CreateCardContainer();
             card.Margin = new Thickness(0, 0, 0, 14);
             StackPanel stack = new StackPanel();
-            stack.Children.Add(new TextBlock { Text = "Cambios hechos por Blackwall (" + _changes.Count + ")", Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 14, Margin = new Thickness(0, 0, 0, 6) });
-            stack.Children.Add(new TextBlock { Text = "Antes de cada cambio se guarda el valor que tenía Windows. «Revertir todo» los restaura sin depender del punto de restauración. Cada operación y su comprobación quedan en " + ChangeLogPath + ".", Foreground = TextSecondary, FontSize = 12.3, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+            stack.Children.Add(new TextBlock { Text = "Revertir cambios de Blackwall", Foreground = TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 16, Margin = new Thickness(0, 0, 0, 6) });
+            stack.Children.Add(new TextBlock { Text = "«Revertir todo» recupera los valores guardados en el registro de cambios de Blackwall. «Restablecer todo lo de Blackwall» también busca ajustes de WinUtil y Ceito de versiones anteriores e intenta devolverlos a sus valores predeterminados cuando los puede identificar.", Foreground = TextSecondary, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
 
             WrapPanel actions = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
             // Covers what older versions applied without a journal too: the problem fixer's main button.
-            Button resetAll = CreateStyledButton("Restablecer todo lo de Blackwall", true);
+            Button resetAll = CreateStyledButton("Restablecer todo lo de Blackwall", false);
             resetAll.Margin = new Thickness(0, 0, 8, 8);
             resetAll.ToolTip = "Deshace todos los ajustes de Blackwall de este equipo, de cualquier versión, y vuelve a los valores de Windows";
             resetAll.Click += async (s, e) => await RunUiActionAsync("tweaks-batch", resetAll, ResetEverythingAsync);
@@ -8106,12 +11124,18 @@ $inventory = @(
         private async Task<OtaRelease> FetchSignedReleaseAsync(string url, string stage, System.Threading.CancellationToken cancel, bool retain = false)
         {
             string manifest = Path.Combine(stage, "update.json");
+            FileStream stageLock = null;
             try
             {
+                if (!retain) stageLock = OtaInstaller.AcquireStageLock(stage);
                 await OtaDownload.Fetch(url, manifest, 262144, 0, null, cancel);
                 return OtaProtocol.Verify(File.ReadAllBytes(manifest), OtaProtocol.PublicKey());
             }
-            finally { if (!retain) { try { if (File.Exists(manifest)) File.Delete(manifest); Directory.Delete(stage); } catch { } } }
+            finally
+            {
+                if (stageLock != null) { try { stageLock.Dispose(); } catch { } }
+                if (!retain) { try { OtaInstaller.CleanStage(stage); } catch { } }
+            }
         }
 
         private async Task CheckRemoteOtaAsync(bool silentOnUpToDate)
@@ -8133,7 +11157,7 @@ $inventory = @(
 
         private void AnnounceAvailableUpdate()
         {
-            if (UpdateOnly || _availableRelease == null || _announcedRelease == _availableRelease.Version || _otaDialog != null || !IsLoaded || !IsVisible || WindowState == WindowState.Minimized) return;
+            if (_availableRelease == null || _announcedRelease == _availableRelease.Version || _otaDialog != null || !IsLoaded || !IsVisible || WindowState == WindowState.Minimized) return;
             _announcedRelease = _availableRelease.Version;
             if (_otaNotice != null) _rootGrid.Children.Remove(_otaNotice);
             var content = new StackPanel();
@@ -8274,11 +11298,12 @@ $inventory = @(
             dialog.Resources = Resources;
             KeyboardNavigation.SetTabNavigation(dialog, KeyboardNavigationMode.Cycle);
             var cancel = new System.Threading.CancellationTokenSource();
+            var cancellation = cancel.Token;
             bool busy = false;
             bool handedOff = false;
             string activeStage = null;
             dialog.PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { dialog.Close(); e.Handled = true; } };
-            dialog.Closed += (s, e) => { cancel.Cancel(); if (!handedOff && activeStage != null) { try { File.WriteAllText(Path.Combine(activeStage, "cancelled"), "1"); } catch { } } };
+            dialog.Closed += (s, e) => { try { cancel.Cancel(); } finally { cancel.Dispose(); } if (!handedOff && activeStage != null) { try { File.WriteAllText(Path.Combine(activeStage, "cancelled"), "1"); } catch { } } };
             var hero = new StackPanel();
             var brand = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
             brand.MouseLeftButtonDown += (s, e) => { if (e.LeftButton == MouseButtonState.Pressed) dialog.DragMove(); };
@@ -8342,14 +11367,13 @@ $inventory = @(
                 try
                 {
                     OtaProtocol.Https(manifestUrl);
-                    available = await FetchSignedReleaseAsync(manifestUrl, OtaInstaller.NewStage(), cancel.Token);
-                    if (UpdateOnly && (available.Version != RequestedUpdateVersion || available.Hash != RequestedUpdateHash)) throw new InvalidDataException("La publicación cambió desde tu confirmación. Cierra este aviso y comprueba de nuevo.");
+                    available = await FetchSignedReleaseAsync(manifestUrl, OtaInstaller.NewStage(), cancellation);
                     bool newer = IsNewerVersion(available.Version, installed);
                     showingInstalled = false; showNotes();
                     status.Text = newer ? "✓  Firma verificada · versión " + available.Version + " disponible" : "Ya estás al día: no hay una versión posterior a la instalada.";
                     install.IsEnabled = newer;
                 }
-                catch (Exception ex) { status.Text = cancel.IsCancellationRequested ? "Comprobación cancelada." : "No se pudo comprobar: " + ex.Message; }
+                catch (Exception ex) { status.Text = cancellation.IsCancellationRequested ? "Comprobación cancelada." : "No se pudo comprobar: " + ex.Message; }
                 finally { busy = false; check.IsEnabled = true; progress.Visibility = Visibility.Collapsed; }
             };
             check.Click += async (s, e) => await checkForUpdates();
@@ -8359,31 +11383,39 @@ $inventory = @(
                 busy = true; install.IsEnabled = false; check.IsEnabled = false;
                 _otaInProgress = true;
                 TextBlock toastStatus; ProgressBar toastProgress; Button toastAction;
-                var toast = CreateOtaProgress(() => cancel.Cancel(), out toastStatus, out toastProgress, out toastAction);
+                var toast = CreateOtaProgress(() => { if (!cancellation.IsCancellationRequested) cancel.Cancel(); }, out toastStatus, out toastProgress, out toastAction);
                 dialog.Hide();
                 var enabledStates = _rootGrid.Children.OfType<UIElement>().Where(element => element != toast).ToDictionary(element => element, element => element.IsEnabled);
                 foreach (var element in enabledStates.Keys) element.IsEnabled = false;
                 var focusToast = Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => toastAction.Focus()));
                 bool helperLaunched = false;
+                FileStream stageLock = null;
                 try
                 {
+                    if (OtaProtocol.Elevated())
+                        OtaInstaller.EnsureSameInteractiveAccount(_sessionAccount, WindowsIdentity.GetCurrent().Name);
+                    OtaInstaller.EnsureTargetWritable(Process.GetCurrentProcess().MainModule.FileName);
                     string stage = OtaInstaller.NewStage();
                     activeStage = stage;
+                    stageLock = OtaInstaller.AcquireStageLock(stage);
                     toastStatus.Text = "Verificando la actualización…";
-                    var release = await FetchSignedReleaseAsync(manifestUrl, stage, cancel.Token, true);
+                    var release = await FetchSignedReleaseAsync(manifestUrl, stage, cancellation, true);
                     if (release.Version != available.Version || release.Hash != available.Hash || release.Size != available.Size || !IsNewerVersion(release.Version, installed)) throw new InvalidDataException("La versión publicada cambió; vuelve a comprobarla.");
                     toastProgress.IsIndeterminate = false;
-                    await OtaDownload.Fetch(release.Url, Path.Combine(stage, "Blackwall.exe"), 104857600, release.Size, (bytes, total) => Dispatcher.BeginInvoke(new Action(() => { toastProgress.Value = bytes * 100.0 / total; toastStatus.Text = "Descargando · " + (int)(bytes * 100.0 / total) + " %"; })), cancel.Token);
+                    await OtaDownload.Fetch(release.Url, Path.Combine(stage, "Blackwall.exe"), 104857600, release.Size, (bytes, total) => Dispatcher.BeginInvoke(new Action(() => { toastProgress.Value = bytes * 100.0 / total; toastStatus.Text = "Descargando · " + (int)(bytes * 100.0 / total) + " %"; })), cancellation);
                     toastStatus.Text = "Verificando el archivo descargado…";
                     OtaProtocol.VerifyBinary(Path.Combine(stage, "Blackwall.exe"), release);
                     while (_pendingTweaks.Count > 0 || _uiActions.Count > 0 || _operations.Any(operation => !operation.Finished))
                     {
                         toastStatus.Text = "Esperando a que terminen las tareas en curso…";
-                        cancel.Token.ThrowIfCancellationRequested();
+                        cancellation.ThrowIfCancellationRequested();
                         await Task.Delay(200);
                     }
                     toastStatus.Text = "Paquete verificado. Preparando reinicio…";
-                    cancel.Token.ThrowIfCancellationRequested();
+                    cancellation.ThrowIfCancellationRequested();
+                    // Release stage.lock right before handoff so the unelevated helper or worker can acquire it.
+                    stageLock.Dispose();
+                    stageLock = null;
                     if (OtaProtocol.Elevated())
                     {
                         string token = Guid.NewGuid().ToString("N");
@@ -8393,22 +11425,24 @@ $inventory = @(
                         string ready = Path.Combine(stage, "prepared-ready"), error = Path.Combine(stage, "prepared-error");
                         for (int attempt = 0; attempt < 150; attempt++)
                         {
-                            cancel.Token.ThrowIfCancellationRequested();
-                            if (File.Exists(error)) throw new IOException("El instalador no pudo prepararse: " + File.ReadAllText(error));
-                            if (File.Exists(ready) && File.ReadAllText(ready) == token) break;
+                            cancellation.ThrowIfCancellationRequested();
+                            string preparedError = OtaInstaller.TryReadSignal(error);
+                            if (preparedError != null) throw new IOException("El instalador no pudo prepararse: " + preparedError);
+                            if (OtaInstaller.TryReadSignal(ready) == token) break;
                             if (attempt == 149) throw new TimeoutException("El instalador no respondió; Blackwall permanece abierto.");
                             await Task.Delay(100);
                         }
                     }
                     else await OtaInstaller.Start(stage);
-                    cancel.Token.ThrowIfCancellationRequested();
+                    cancellation.ThrowIfCancellationRequested();
                     toastAction.IsEnabled = false;
                     handedOff = true;
                     Application.Current.Shutdown();
                 }
                 catch (Exception ex)
                 {
-                    bool wasCancelled = cancel.IsCancellationRequested;
+                    if (stageLock != null) { try { stageLock.Dispose(); } catch { } stageLock = null; }
+                    bool wasCancelled = cancellation.IsCancellationRequested;
                     if (activeStage != null)
                     {
                         if (helperLaunched) { try { File.WriteAllText(Path.Combine(activeStage, "cancelled"), "1"); } catch { } }
@@ -8427,15 +11461,10 @@ $inventory = @(
                 }
             };
             install.Click += async (s, e) => await installUpdate();
-            dialog.Loaded += async (s, e) =>
+            dialog.Loaded += (s, e) =>
             {
                 AnimateEntrance(body, 4, 180);
-                if (UpdateOnly)
-                {
-                    await checkForUpdates();
-                    if (dialog.IsVisible && !cancel.IsCancellationRequested && install.IsEnabled) await installUpdate();
-                }
-                else if (install.IsEnabled) install.Focus(); else check.Focus();
+                if (install.IsEnabled) install.Focus(); else check.Focus();
             };
             var layout = new Grid(); layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); layout.RowDefinitions.Add(new RowDefinition()); layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             layout.Children.Add(heroFrame);
@@ -8560,8 +11589,9 @@ $inventory = @(
             foreach (var s in ConvertToDictList(mem.ContainsKey("slots") ? mem["slots"] : null))
             {
                 bool used = GetBool(s, "occupied");
+                double slotGb = GetDouble(s, "capacityGb");
                 int mv = GetInt(s, "voltageMv");
-                slots.Rows.Add(new[] { GetStr(s, "slotName"), GetStr(s, "bankLabel"), used ? "Ocupada" : "Libre", used ? Unit(GetStr(s, "capacityGb"), "GB") : "—", used ? Unit(GetStr(s, "speedMhz"), "MHz") : "—",
+                slots.Rows.Add(new[] { GetStr(s, "slotName"), GetStr(s, "bankLabel"), used ? "Ocupada" : "Libre", used && slotGb > 0 ? Unit(GetStr(s, "capacityGb"), "GB") : "—", used ? Unit(GetStr(s, "speedMhz"), "MHz") : "—",
                     used ? GetStr(s, "manufacturer") : "—", used ? GetStr(s, "partNumber").Trim() : "—", used ? MaskSerial(GetStr(s, "serialNumber"), anonymize) : "—", used ? (mv > 0 ? mv + " mV" : "Sin informar") : "—" });
             }
             if (slots.Rows.Count > 0) memory.Tables.Add(slots);
@@ -8617,7 +11647,10 @@ $inventory = @(
             }
             else blackwall.Add("Optimizaciones activas", "Sin consultar (abre WinUtil o Ceito para revisarlas)");
             blackwall.Add("Puntos de restauración", _loadedModules.Contains("safety") ? _restorePoints.Count.ToString() : "Sin consultar");
-            blackwall.Add("Punto de restauración verificado", RestorePointSummary());
+            string rpReport = _restorePointRecord == null ? "Sin punto verificado"
+                : _restorePointStatus == "deleted" ? "Eliminado (" + RestorePointSummary() + ")"
+                : RestorePointSummary();
+            blackwall.Add("Punto de restauración verificado", rpReport);
             blackwall.Add("Cambios que se pueden revertir", _changes.Count.ToString());
             report.Sections.Add(blackwall);
             return report;
@@ -9029,7 +12062,7 @@ $inventory = @(
         {
             Border card = new MaterialCard
             {
-                Animate = () => MotionAllowed,
+                Animate = () => MotionAllowed && !IsScrollActive(),
                 Uid = "motion-card",
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(16),
@@ -9040,53 +12073,119 @@ $inventory = @(
             return card;
         }
 
+        private void CopyHardwareText(string text)
+        {
+            try { Clipboard.SetText(text); SetStatus("Copiado al portapapeles", "Listo"); }
+            catch (Exception ex) { SetStatus("No se pudo copiar", ex.Message); }
+        }
+
+        private TextBlock HardwareValue(string value, double size = 12)
+        {
+            var text = new TextBlock { Text = string.IsNullOrWhiteSpace(value) ? "Sin datos" : value,
+                Foreground = size > 12 ? TextPrimary : TextSecondary, FontSize = size,
+                FontWeight = size > 12 ? FontWeights.SemiBold : FontWeights.Normal, TextWrapping = TextWrapping.Wrap,
+                Cursor = Cursors.Hand, ToolTip = "Clic para copiar", Margin = new Thickness(0, 5, 0, 0) };
+            text.MouseLeftButtonUp += (s, e) => CopyHardwareText(text.Text);
+            return text;
+        }
+
+        private static readonly SolidColorBrush BentoWellDark = CreateFrozenAlphaBrush(144, 9, 11, 16);
+        private static readonly SolidColorBrush BentoWellLight = CreateFrozenAlphaBrush(134, 194, 202, 212);
+        private static readonly SolidColorBrush MeterTrackDark = CreateFrozenAlphaBrush(216, 28, 34, 45);
+        private static readonly SolidColorBrush MeterTrackLight = CreateFrozenAlphaBrush(216, 182, 191, 203);
+        private static readonly LinearGradientBrush MeterFillCrimson = CreateHorizontalGradient("#8F1828", "#FF8B80");
+        private static readonly LinearGradientBrush MeterFillMint = CreateHorizontalGradient("#1F6E50", "#8BD8B5");
+        private static LinearGradientBrush CreateHorizontalGradient(string left, string right)
+        {
+            var g = new LinearGradientBrush((Color)ColorConverter.ConvertFromString(left), (Color)ColorConverter.ConvertFromString(right), new Point(0, 0.5), new Point(1, 0.5));
+            g.Freeze();
+            return g;
+        }
+        private Brush BentoWellBrush() { return _isDark ? BentoWellDark : BentoWellLight; }
+
+        private Border BentoStatChip(string label, string value)
+        {
+            var stack = new StackPanel();
+            stack.Children.Add(new TextBlock { Text = label, FontSize = 10.5, Foreground = TextSecondary, TextTrimming = TextTrimming.CharacterEllipsis });
+            stack.Children.Add(new TextBlock { Text = string.IsNullOrWhiteSpace(value) ? "Sin datos" : value, FontSize = 12.5, FontWeight = FontWeights.Bold, Foreground = TextPrimary, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis });
+            var chip = new Border
+            {
+                Child = stack, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1),
+                Background = BentoWellBrush(), BorderBrush = BorderSubtle,
+                Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(0, 0, 8, 0),
+                Cursor = Cursors.Hand, ToolTip = "Clic para copiar: " + (string.IsNullOrWhiteSpace(value) ? label : value)
+            };
+            chip.MouseLeftButtonUp += (s, e) => CopyHardwareText(string.IsNullOrWhiteSpace(value) ? "" : value);
+            return chip;
+        }
+
+        private StackPanel BentoMeterBlock(string leftLabel, string rightValue, double fraction, bool mint)
+        {
+            var wrap = new StackPanel { Margin = new Thickness(0, 2, 0, 2) };
+            var top = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var right = new TextBlock { Text = rightValue, Foreground = TextPrimary, FontSize = 11.5, FontWeight = FontWeights.Bold };
+            DockPanel.SetDock(right, Dock.Right);
+            top.Children.Add(right);
+            top.Children.Add(new TextBlock { Text = leftLabel, Foreground = TextSecondary, FontSize = 11.5, TextTrimming = TextTrimming.CharacterEllipsis });
+            wrap.Children.Add(top);
+            wrap.Children.Add(HardwareMeter(fraction, mint));
+            return wrap;
+        }
+
+        private Border HardwareMeter(double fraction, bool mint = false)
+        {
+            fraction = Math.Max(0, Math.Min(1, fraction));
+            var trackGrid = new Grid { Height = 7 };
+            trackGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(fraction, GridUnitType.Star) });
+            trackGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, 1 - fraction), GridUnitType.Star) });
+            trackGrid.Children.Add(new Border { Background = mint ? MeterFillMint : MeterFillCrimson, CornerRadius = new CornerRadius(3.5) });
+            return new Border
+            {
+                Background = _isDark ? MeterTrackDark : MeterTrackLight,
+                BorderBrush = BorderSubtle, BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4), Child = trackGrid
+            };
+        }
+
+        private Border BentoCard(string title, string badgeText, StackPanel content)
+        {
+            var card = CreateCardContainer();
+            card.Padding = new Thickness(18, 16, 18, 16);
+            card.Margin = new Thickness(0, 0, 14, 14);
+            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            if (!string.IsNullOrEmpty(badgeText))
+            {
+                var badge = CreateBadge(badgeText, "low");
+                DockPanel.SetDock(badge, Dock.Right);
+                header.Children.Add(badge);
+            }
+            var labelRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            labelRow.Children.Add(new System.Windows.Shapes.Ellipse { Width = 7, Height = 7, Fill = CyberCyanBrush, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
+            labelRow.Children.Add(new TextBlock { Text = title.ToUpperInvariant(), Foreground = TextSecondary, FontWeight = FontWeights.Bold, FontSize = 11.2, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+            header.Children.Add(labelRow);
+            content.Children.Add(header);
+            card.Child = content;
+            return card;
+        }
+
         private UIElement CreateKvCard(string title, string badgeText, string[,] rows)
         {
-            Border card = CreateCardContainer();
-            card.Margin = new Thickness(0, 0, 10, 10);
-            StackPanel sp = new StackPanel();
-
-            DockPanel hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            Border badge = CreateBadge(badgeText, "low");
-            DockPanel.SetDock(badge, Dock.Right);
-            hdr.Children.Add(badge);
-            hdr.Children.Add(new TextBlock { Text = title, Foreground = TextPrimary, FontWeight = FontWeights.Bold, FontSize = 13.5, TextWrapping = TextWrapping.Wrap });
-            sp.Children.Add(hdr);
-
-            int count = rows.GetLength(0);
-            for (int i = 0; i < count; i++)
+            var stack = new StackPanel();
+            var card = BentoCard(title, badgeText, stack);
+            for (int i = 0; i < rows.GetLength(0); i++)
             {
-                Border rowBorder = new Border
-                {
-                    BorderBrush = BorderSubtle,
-                    BorderThickness = new Thickness(0, 0, 0, i == count - 1 ? 0 : 1),
-                    Padding = new Thickness(0, 8, 0, 8)
-                };
-                Grid rdp = new Grid();
-                rdp.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42, GridUnitType.Star) });
-                rdp.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(58, GridUnitType.Star) });
-                TextBox valBox = new TextBox
-                {
-                    Text = rows[i, 1],
-                    Foreground = TextPrimary,
-                    Background = Brushes.Transparent,
-                    BorderThickness = new Thickness(0),
-                    IsReadOnly = true,
-                    FontWeight = FontWeights.SemiBold,
-                    FontFamily = FontFamily,
-                    FontSize = 12,
-                    TextWrapping = TextWrapping.Wrap,
-                    TextAlignment = TextAlignment.Right,
-                    Padding = new Thickness(8, 0, 0, 0)
-                };
-                Grid.SetColumn(valBox, 1);
-                rdp.Children.Add(valBox);
-                rdp.Children.Add(new TextBlock { Text = rows[i, 0], Foreground = TextSecondary, FontSize = 11.5, TextWrapping = TextWrapping.Wrap });
-                rowBorder.Child = rdp;
-                sp.Children.Add(rowBorder);
+                var row = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62, GridUnitType.Star) });
+                row.Children.Add(new TextBlock { Text = rows[i, 0], Foreground = TextSecondary, FontSize = 11.5,
+                    TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center });
+                var value = HardwareValue(rows[i, 1], 12.5);
+                value.TextAlignment = TextAlignment.Right;
+                value.Margin = new Thickness(6, 0, 0, 0);
+                Grid.SetColumn(value, 1);
+                row.Children.Add(value);
+                stack.Children.Add(row);
             }
-
-            card.Child = sp;
             return card;
         }
 
@@ -9113,7 +12212,7 @@ $inventory = @(
             Button btn = new Button
             {
                 Content = text,
-                Foreground = primary ? BrushHex("#182232") : TextPrimary,
+                Foreground = primary ? SilverButtonText : TextPrimary,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(14, 8, 14, 8),
                 FontSize = 12,
@@ -9123,13 +12222,16 @@ $inventory = @(
             btn.SetResourceReference(Control.BackgroundProperty, primary ? "MaterialSilver" : "MaterialButtonSurface");
             btn.SetResourceReference(Control.BorderBrushProperty, "MaterialEdge");
 
-            var pressScale = new ScaleTransform(1, 1);
-            btn.RenderTransformOrigin = new Point(0.5, 0.5);
-            btn.RenderTransform = pressScale;
             btn.PreviewMouseLeftButtonDown += (s, e) =>
             {
                 if (!MotionAllowed) return;
                 PlayButtonSheen(btn);
+                var pressScale = btn.RenderTransform as ScaleTransform;
+                if (pressScale == null || pressScale.IsFrozen)
+                {
+                    btn.RenderTransformOrigin = new Point(.5, .5);
+                    btn.RenderTransform = pressScale = new ScaleTransform();
+                }
                 pressScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1, 0.97, TimeSpan.FromMilliseconds(90)) { AutoReverse = true, FillBehavior = FillBehavior.Stop });
                 pressScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1, 0.97, TimeSpan.FromMilliseconds(90)) { AutoReverse = true, FillBehavior = FillBehavior.Stop });
             };
@@ -9152,15 +12254,14 @@ $inventory = @(
             button.Content = "En curso…";
             try { await action(); }
             catch (Exception ex) { SetStatus("No se completó: " + ex.Message, "Consulta la consola"); AppendLog(ex.Message, "ERROR"); }
-            finally { _uiActions.Remove(key); button.IsEnabled = true; button.Content = label; }
-        }
-
-        private void AddFilterButton(Panel parent, string text, bool active, Action onClick)
-        {
-            Button b = CreateStyledButton(text, active);
-            b.Margin = new Thickness(0, 0, 8, 6);
-            b.Click += (s, e) => onClick();
-            parent.Children.Add(b);
+            finally
+            {
+                _cachedPages.Clear();
+                _uiActions.Remove(key);
+                if (button == _winutilApplySelectedBtn || button == _winutilRevertSelectedBtn)
+                    UpdateWinUtilActionBar();
+                else { button.IsEnabled = true; button.Content = label; }
+            }
         }
 
         // Legacy tags → level and source, so existing AppendLog(msg, TAG) calls keep working unchanged.
@@ -9279,6 +12380,7 @@ $inventory = @(
             RunOnUi(() =>
             {
                 if (op.Finished) return;
+                _cachedPages.Clear();
                 op.Finished = true; op.Ok = ok; op.Summary = summary; op.Ended = DateTime.Now;
                 if (ok && op.Steps > 0) op.Done = op.Steps;
                 if (ok) _operationsCompleted++; else _operationsFailed++;
@@ -9288,11 +12390,12 @@ $inventory = @(
             AppendLog(summary, ok ? "success" : "error", op.Source);
         }
 
-        // Wraps a one-shot system task (SFC, DISM, upgrades...) so it always ends as completed or failed; never throws to a click handler.
+        // Wraps a one-shot system task (SFC, DISM, upgrades...) so it always ends as completed or failed; preserves cancellation.
         private async Task<bool> RunOperationAsync(string title, string source, Func<ActivityOperation, Task<string>> work)
         {
             var op = BeginOperation(title, source, 0);
             try { CompleteOperation(op, true, await work(op) ?? title + ": finalizado"); return true; }
+            catch (OperationCanceledException) { CompleteOperation(op, false, title + ": cancelado por el usuario"); throw; }
             catch (Exception ex) { CompleteOperation(op, false, title + ": " + ex.Message); SetStatus("No se completó: " + title, "Consulta el registro de actividad"); return false; }
         }
 

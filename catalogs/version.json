@@ -1,14 +1,14 @@
 {
-  "appVersion": "1.5.2",
+  "appVersion": "1.6.0",
   "updateManifestUrl": "https://raw.githubusercontent.com/DylanRico/BlackWallOptimizer/main/catalogs/update.json",
   "changelog": [
-    "Seguridad: Limpieza temporal sin seguir enlaces (junctions) ni salir de Windows\\Temp al ejecutar con otra cuenta.",
-    "Seguridad: Diario duradero con validación por valor, reversión automática ante fallos a medias y bloqueo de Inicio HKCU ajeno.",
-    "Software: Descargas directas verificadas por firmante Authenticode esperado, detección anclada y bloqueo de apps por usuario en otra cuenta.",
-    "Software: WinGet reconoce el código «ya está al día» (-1978335189), los lotes cuentan éxitos reales y limpian errores al reintentar.",
-    "Hardware: Detección SMBIOS oficial para LPDDR3/4/5 y memoria soldada, mostrando N/D o Sin informar si WMI omite datos.",
-    "Mantenimiento: SFC, DISM y caché DNS bloquean doble clic simultáneo y la compilación conserva solo los 3 respaldos más recientes.",
-    "Interfaz: Cabecera sin recortes con tooltip completo, buscador Ctrl+K con títulos cortos y riesgos en español.",
-    "Interfaz: Sin glifo roto en DISM, subtítulo SRSetRestorePointW, botones adaptables y pie ámbar coherente en tarjetas parciales."
+    "Interfaz: Fondo de plasma GPU (DrawingVisual en 3 capas y orbes 64x64) con flujo continuo al hacer scroll y 5,8x menos CPU.",
+    "Hardware: Nuevo tablero Bento con tarjetas de CPU, GPU, RAM con mapa clicable de ranuras, almacenamiento y copia con un clic.",
+    "WinUtil: Nuevo diseño en 3 columnas estilo Chris Titus con tooltips diferidos, perfiles automáticos y búsqueda en Preferencias.",
+    "Software: Vista minimalista con transporte automático y 15 apps nuevas (SQL 2025, SSMS 22, VS 2026/2022, Claude, Codex, Antigravity).",
+    "Motor Windows: Sincronización SCM al revertir servicios (sin error 1058), bloqueo HKCU/AppX en UAC cruzado y avisos de CPU.",
+    "Instalador: Modificación real de Visual Studio vía vswhere, reintento MSI 1618, diagnóstico 1603 y espejo HTTPS para VLC.",
+    "OTA y seguridad: TLS 1.3 con respaldo a 1.2, cerrojo stage.lock, Authenticode de cadena completa y limpieza de carpetas huérfanas.",
+    "Rendimiento: Caché de pestañas, retiro de 33 BitmapCache en Software y reemplazo de ~75 TextBox por TextBlock ligeros."
   ]
 }

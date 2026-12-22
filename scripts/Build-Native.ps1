@@ -10,7 +10,7 @@ function Get-BuildHash([string]$Path) { Get-StreamHash ([IO.File]::OpenRead($Pat
 $started = [Diagnostics.Stopwatch]::StartNew()
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
-$referenceNames = @('WPF\PresentationFramework.dll', 'WPF\PresentationCore.dll', 'WPF\WindowsBase.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.Management.dll')
+$referenceNames = @('WPF\PresentationFramework.dll', 'WPF\PresentationCore.dll', 'WPF\WindowsBase.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.Management.dll', 'System.ServiceProcess.dll')
 
 # Report every missing input before touching the output, so a broken checkout never looks like a compiler error.
 $required = @(

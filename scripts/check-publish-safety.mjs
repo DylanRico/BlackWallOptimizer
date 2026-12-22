@@ -9,16 +9,37 @@ const rules = [
   ["github-token", /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
   ["aws-access-key", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
   ["credential-value", /(?:password|passwd|client_secret|api_key|access_token|secret_key)\s*[:=]\s*["'][^"'\r\n]{8,}["']/i],
-  ["personal-path", /[A-Z]:\\Users\\(?!Public\\|Default\\)[^\\\s]+\\/i]
+  ["personal-path", /[A-Z]:[\\/]+Users[\\/]+(?!(?:Public|Default)(?:[\\/]|$))[^\\/\r\n"<>]+[\\/]/i]
 ];
 const forbidden = file => /(^|\/)(?:artifacts|node_modules|target|\.cache|\.aws|\.ssh|\.codex|\.gemini|\.vscode)(\/|$)|(^|\/)\.env(?:\..*)?$|\.(?:pfx|p12|pem|key|dpapi|dmp|log|bak|old|update|db|sqlite3?)$/i.test(file) && !/\.env\.(?:example|sample)$/.test(file);
 const secretRules = value => rules.filter(([, pattern]) => pattern.test(value)).map(([name]) => name);
+const historyRange = /^[\w.][\w./~^-]*\.\.[\w.][\w./~^-]*$/;
+function manifestRules(bytes) {
+  try {
+    const { payload } = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+    if (typeof payload !== "string" || !payload.length) return ["invalid-update-payload"];
+    const decoded = Buffer.from(payload, "base64");
+    if (decoded.toString("base64") !== payload) return ["invalid-update-payload"];
+    const text = decoded.toString("utf8");
+    return secretRules(text);
+  } catch {
+    return ["invalid-update-payload"];
+  }
+}
 const git = args => execFileSync("git", args, { maxBuffer: 25 * 1024 * 1024 });
 const args = process.argv.slice(2);
 if (args.includes("--self-test")) {
   assert.ok(secretRules("ghp_" + "x".repeat(36)).includes("github-token"));
   assert.ok(secretRules("-----BEGIN " + "PRIVATE KEY-----").includes("private-key"));
   assert.ok(secretRules("<" + "D>" + "A".repeat(100) + "</D>").includes("private-rsa-xml"));
+  for (const separator of ["/", "\\", "\\\\"]) {
+    const path = ["C:", "Users", "Test Account", "file"].join(separator);
+    assert.ok(secretRules(path).includes("personal-path"));
+    const payload = Buffer.from(JSON.stringify({ path })).toString("base64");
+    assert.ok(manifestRules(Buffer.from(JSON.stringify({ payload }))).includes("personal-path"));
+  }
+  assert.ok(historyRange.test("HEAD~2..HEAD^"));
+  assert.ok(!historyRange.test("--all..HEAD"));
   assert.ok(forbidden("update-signing.dpapi"));
   assert.ok(forbidden("artifacts/hardware.json"));
   assert.ok(forbidden(".env.production"));
@@ -36,6 +57,9 @@ let checked = 0;
 function inspect(file, bytes, revision) {
   checked++;
   if (forbidden(file) || /\.(?:exe|dll)$/i.test(file)) findings.push({ file, revision, rule: "private-or-generated-path" });
+  if (/(?:^|\/)update\.json$/i.test(file)) {
+    for (const rule of manifestRules(bytes)) findings.push({ file, revision, rule });
+  }
   const binary = /\.(?:exe|dll|png|ico|jpg|jpeg|woff2?)$/i.test(file);
   for (const encoding of binary ? ["latin1", "utf16le"] : ["utf8"]) {
     for (const rule of secretRules(bytes.toString(encoding))) findings.push({ file, revision, rule });
@@ -44,7 +68,7 @@ function inspect(file, bytes, revision) {
 for (const file of new Set(files)) inspect(file, staged ? git(["show", ":" + file]) : readFileSync(file), staged ? "index" : "worktree");
 if (historyIndex >= 0) {
   const range = args[historyIndex + 1];
-  if (!range || !/^[\w./-]+\.\.[\w./-]+$/.test(range)) throw new Error("Use --history base..head");
+  if (!range || !historyRange.test(range)) throw new Error("Use --history base..head");
   const commits = git(["rev-list", range]).toString("utf8").trim().split("\n").filter(Boolean);
   for (const commit of commits) {
     const paths = git(["diff-tree", "--no-commit-id", "--name-only", "--diff-filter=ACMR", "-r", "-z", commit]).toString("utf8").split("\0").filter(Boolean);

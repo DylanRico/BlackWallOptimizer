@@ -28,6 +28,7 @@ internal static class NativeUiSelfCheck
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--installer-timeout-fixture") { Thread.Sleep(1200); return 0; }
         if (args.Length < 2 || args.Length > 3 || (args.Length == 3 && args[2] != "--scan"))
         {
             Console.Error.WriteLine("Usage: NativeUiSelfCheck.exe <Blackwall.preview.exe> <screenshot-directory> [--scan]");
@@ -47,7 +48,10 @@ internal static class NativeUiSelfCheck
             var appxRunner = _type.GetField("_appxTool", Private);
             if (appxRunner != null) appxRunner.SetValue(_window, new Func<string, string, string>((tool, command) =>
             {
-                if (tool == "powershell" && !command.Contains("Remove-Appx")) return "{\"installed\":false,\"provisioned\":false,\"inventory\":\"\"}";
+                // Every package of the read reported absent (one entry per name in $names).
+                if (tool == "powershell" && !command.Contains("Remove-Appx"))
+                    return "{" + string.Join(",", System.Text.RegularExpressions.Regex.Matches(command.Split(';').First(s => s.Contains("$names = ")), "'([^']+)'").Cast<System.Text.RegularExpressions.Match>()
+                        .Select(m => "\"" + m.Groups[1].Value + "\":{\"installed\":false,\"provisioned\":false,\"inventory\":\"\"}")) + "}";
                 throw new InvalidOperationException("APPX/Store write outside its fake fixture: " + tool);
             }));
             ((DispatcherTimer)Field("_scriptMonitorTimer")).Stop();
@@ -57,14 +61,18 @@ internal static class NativeUiSelfCheck
             Check(_window.WindowState == WindowState.Maximized, "application starts maximized");
             CheckWindowBounds();
             CheckStartupRouting();
+            CheckSoftwareInstallerHelpers(args[1]);
             CheckSmoothScrolling();
             CheckParticles();
             CheckEmbeddedCatalog();
             CheckCpuCacheMb();
+            CheckBentoAndTabCache();
             CheckAdaptiveCards();
             CheckCeitoMotionLifecycle();
             CheckHiddenMonitorPolling();
             CheckActiveNavDoesNotRebuild();
+            CheckSectionLayout();
+            CheckInitialReadRecovery();
 
             MarkLoaded("hardware");
             Call("RenderCurrentTab");
@@ -76,6 +84,10 @@ internal static class NativeUiSelfCheck
             Task simulatedScan = Read("hardware", "Auditoría de hardware", () => scanSource.Task);
             PumpUntil(() => Reads.Contains("hardware"));
             Check(Activity.HorizontalAlignment == HorizontalAlignment.Center && Activity.VerticalAlignment == VerticalAlignment.Center, "hardware scan is centered");
+            Check(((TextBlock)Field("_activityTitle")).Text == "Detectando el equipo…" &&
+                !((TextBlock)Field("_statusText")).Text.Contains("AUDITORÍA PENDIENTE") &&
+                !((TextBlock)Field("_deviceBadgeText")).Text.Contains("Inicializando"),
+                "initial hardware detection is announced only in the progress notice");
             Check(((ProgressBar)Field("_activityProgress")).Value == 0, "hardware scan begins at zero completed stages");
             Call("ReportReadProgress", "hardware", 4, 8, "Memoria y sistema · 4/8");
             Check(((ProgressBar)Field("_activityProgress")).Value == 50 && ((TextBlock)Field("_activityDetail")).Text.Contains("Memoria"), "hardware scan shows real completed stage progress");
@@ -166,6 +178,8 @@ internal static class NativeUiSelfCheck
             CheckVisualPreferences(args[1], preferences);
             CheckTweakPresentation(args[1]);
             CheckTweakEngine();
+            CheckCpuWarningsAndPowerMemo();
+            CheckReviewedEngineFixes();
             CheckApplyPreview(args[1]);
             CheckFullReset();
             CheckOfficialSources();
@@ -182,12 +196,20 @@ internal static class NativeUiSelfCheck
             CheckStableSectionFilters(args[1]);
             SetField("_hardware", null); // the section filter checks ran on a hardware fixture
             CheckContrast();
+            var activeSwitch = (Button)Call("CreateSwitch", true, true, "Tema oscuro");
+            activeSwitch.Resources = _window.Resources;
+            var activeTrack = (Border)activeSwitch.Content;
+            Color darkTrack = ((SolidColorBrush)activeTrack.Background).Color;
             ((Button)Field("_themeBtn")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             ((Button)Field("_themeBtn")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             ((Button)Field("_themeBtn")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Snapshot(args[1], "native-light-small.png", 1080, 700);
             Check(!(bool)Field("_isDark"), "theme control switches to light mode");
             CheckContrast();
+            Color lightTrack = ((SolidColorBrush)activeTrack.Background).Color;
+            Check(lightTrack != darkTrack && 1.05 / (Luminance(lightTrack) + 0.05) >= 4.5 &&
+                (Luminance(((SolidColorBrush)Field("BgSurface")).Color) + 0.05) / (Luminance(((SolidColorBrush)activeTrack.BorderBrush).Color) + 0.05) >= 4.5,
+                "switch track follows theme changes with 4.5:1 knob and light surface contrast");
             foreach (double scale in new[] { 1.25, 1.5, 2.0 }) Snapshot(args[1], "native-light-scale-" + (int)(scale * 100) + ".png", 1080, 700, null, scale);
             Check(Reads.Count == 0 && Field("_hardware") == null, "offscreen rendering never starts system reads");
             if (args.Length == 3)
@@ -269,8 +291,7 @@ internal static class NativeUiSelfCheck
             var animated = (IList)Field("_motionEntrances");
             Check(animated.Count > 1, "page entrance animates multiple shared cards");
             var first = (FrameworkElement)animated[0];
-            var transform = (TransformGroup)first.RenderTransform;
-            var translate = (TranslateTransform)transform.Children[1];
+            var translate = (TranslateTransform)first.RenderTransform;
             Check(translate.HasAnimatedProperties && first.HasAnimatedProperties, "card entrance has native opacity and translation clocks");
             Console.WriteLine("Motion sample: sidebar=" + intermediate.ToString("F1") + " DIP; cardY=" + translate.Y.ToString("F1") + "; opacity=" + first.Opacity.ToString("F2"));
             Call("PlayButtonSheen", (Button)Field("_themeBtn"));
@@ -525,39 +546,37 @@ internal static class NativeUiSelfCheck
             MarkLoaded("tweaks");
             Call("SwitchTab", "ceito");
             Func<DependencyObject> page = () => (DependencyObject)((ScrollViewer)Field("_mainScroll")).Content;
-            var edge = (RotateTransform)Field("_ceitoEdgeRotation");
-            var pulse = (ScaleTransform)Descendants(page()).OfType<Border>().First(b => b.Width == 84 && b.RenderTransform is ScaleTransform).RenderTransform;
-            Check(!edge.HasAnimatedProperties && !pulse.HasAnimatedProperties, "hidden Ceito starts without emblem motion");
-
             var activeKey = (DependencyPropertyKey)typeof(Window).GetField("IsActivePropertyKey", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
             _window.Show(); _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
-            Check(_window.IsVisible && _window.IsActive && edge.HasAnimatedProperties && pulse.HasAnimatedProperties, "visible active Ceito starts emblem motion");
-            _window.SetValue(activeKey, false); Call("UpdateAmbientMotion");
-            Check(!edge.HasAnimatedProperties && !pulse.HasAnimatedProperties, "deactivation stops Ceito motion");
-            _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
-            _window.Hide();
-            var delay = Stopwatch.StartNew(); PumpUntil(() => delay.ElapsedMilliseconds >= 650);
-            Check(!edge.HasAnimatedProperties && !pulse.HasAnimatedProperties, "hiding during the entrance cannot restart the pulse");
-            _window.Show(); _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
-            Check(edge.HasAnimatedProperties && pulse.HasAnimatedProperties, "showing and activating Ceito resumes motion");
-            _window.WindowState = WindowState.Minimized;
-            Check(!edge.HasAnimatedProperties && !pulse.HasAnimatedProperties, "minimizing stops Ceito motion");
-            _window.WindowState = WindowState.Normal; _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
-            SetField("_reduceMotion", true); Call("UpdateMotionPreference");
-            Check(!edge.HasAnimatedProperties && !pulse.HasAnimatedProperties, "reduced motion stops Ceito motion");
-            SetField("_reduceMotion", false); Call("UpdateMotionPreference");
-            Check(edge.HasAnimatedProperties && pulse.HasAnimatedProperties, "restoring motion preference resumes Ceito motion");
+            var emblem = Descendants(page()).OfType<Border>().First(b => b.Width == 84);
+            var emblemHost = (StackPanel)emblem.Parent;
+            Check(emblem.RenderTransform.Value.IsIdentity && emblemHost.RenderTransform.Value.IsIdentity &&
+                !((LinearGradientBrush)emblem.BorderBrush).RelativeTransform.HasAnimatedProperties &&
+                !((FrameworkElement)emblemHost.Parent).RenderTransform.HasAnimatedProperties,
+                "active Ceito keeps the warning emblem and its ring still through the entrance");
+            var slide = Descendants(page()).OfType<StackPanel>().Select(p => p.RenderTransform).OfType<TranslateTransform>().Single();
+            Check(slide.HasAnimatedProperties && Math.Abs(slide.X) <= 16, "Ceito uses a short slide for the step text");
 
             SetField("_ceitoChecking", true);
             Descendants(page()).OfType<Button>().First(b => Convert.ToString(b.Content) == "Siguiente").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var arc = (RotateTransform)Descendants(page()).OfType<System.Windows.Shapes.Path>().First(p => p.RenderTransform is RotateTransform).RenderTransform;
-            Check(!pulse.HasAnimatedProperties && arc.HasAnimatedProperties, "changing wizard step releases the old pulse and starts the waiting arc");
+            Check(arc.HasAnimatedProperties, "the restore-point check retains its waiting arc");
+            _window.SetValue(activeKey, false); Call("UpdateAmbientMotion");
+            Check(!arc.HasAnimatedProperties, "deactivation stops the waiting arc");
+            _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
             _window.Hide();
-            Check(!edge.HasAnimatedProperties && !arc.HasAnimatedProperties, "hiding stops the waiting arc");
+            Check(!arc.HasAnimatedProperties, "hiding stops the waiting arc");
             _window.Show(); _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
-            Check(edge.HasAnimatedProperties && arc.HasAnimatedProperties, "the waiting arc resumes when allowed");
+            Check(arc.HasAnimatedProperties, "the waiting arc resumes when allowed");
+            _window.WindowState = WindowState.Minimized;
+            Check(!arc.HasAnimatedProperties, "minimizing stops the waiting arc");
+            _window.WindowState = WindowState.Normal; _window.SetValue(activeKey, true); Call("UpdateAmbientMotion");
+            SetField("_reduceMotion", true); Call("UpdateMotionPreference");
+            Check(!arc.HasAnimatedProperties, "reduced motion stops the waiting arc");
+            SetField("_reduceMotion", false); Call("UpdateMotionPreference");
+            Check(arc.HasAnimatedProperties, "restoring motion preference resumes the waiting arc");
             Call("SwitchTab", "winutil");
-            Check(!edge.HasAnimatedProperties && !arc.HasAnimatedProperties, "leaving Ceito releases its clocks");
+            Check(!arc.HasAnimatedProperties, "leaving Ceito releases the waiting arc clock");
         }
         finally { _window.Close(); _window = saved; }
     }
@@ -623,19 +642,33 @@ internal static class NativeUiSelfCheck
             var scroll = (ScrollViewer)Field("_mainScroll");
             var root = (FrameworkElement)_window.Content;
             _window.Content = null;
-            using (var host = new HwndSource(new HwndSourceParameters("Blackwall navigation check") { Width = 1100, Height = 650, PositionX = -12000, PositionY = -12000, WindowStyle = unchecked((int)0x90000000) }))
+            using (var host = new HwndSource(new HwndSourceParameters("Blackwall navigation check") { Width = 1100, Height = 480, PositionX = -12000, PositionY = -12000, WindowStyle = unchecked((int)0x90000000) }))
             {
                 host.RootVisual = root;
-                PumpUntil(() => { root.UpdateLayout(); return scroll.ScrollableHeight > 300; }, 10);
-                scroll.ScrollToVerticalOffset(200); scroll.UpdateLayout();
+                PumpUntil(() => { root.UpdateLayout(); return scroll.ScrollableHeight > 80; }, 10);
+                var searchEdge = new Border();
+                if (SystemParameters.ClientAreaAnimation)
+                {
+                    SetField("_reduceMotion", false);
+                    PumpUntil(() => !(bool)Call("IsScrollActive"));
+                    Call("PlaySearchSheen", searchEdge);
+                    Check(searchEdge.BorderBrush is LinearGradientBrush, "search sheen starts before scrolling");
+                }
+                scroll.ScrollToVerticalOffset(Math.Min(120, scroll.ScrollableHeight)); scroll.UpdateLayout();
                 double offset = scroll.VerticalOffset;
-                Check(offset > 0, "active navigation fixture is scrolled");
+                Check(offset > 0 && (bool)Call("IsScrollActive"), "direct offset changes count as active scrolling");
+                Call("PlaySearchSheen", searchEdge);
+                Check(searchEdge.BorderBrush == null, "direct scrolling stops active search reflections and suppresses new ones");
+                SetField("_reduceMotion", true);
                 if ((bool)Field("_sidebarCollapsed")) Call("ToggleSidebar");
                 object page = scroll.Content;
                 ((Dictionary<string, Button>)Field("_navButtons"))["winutil"].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 scroll.UpdateLayout();
                 Check(Object.ReferenceEquals(page, scroll.Content) && scroll.VerticalOffset == offset, "clicking the active tab preserves the page and scroll");
                 Check((bool)Field("_sidebarCollapsed"), "clicking the active tab still closes the sidebar");
+                Task refresh = Read("tweaks", "Prueba WinUtil", () => Task.FromResult(0));
+                PumpUntil(() => refresh.IsCompleted);
+                Check(ReferenceEquals(page, scroll.Content) && scroll.VerticalOffset == offset, "WinUtil refresh updates the mounted page without resetting its scroll");
 
                 string target = Convert.ToString(Descendants((DependencyObject)page).First(e => e.Uid == "motion-card" && e.Tag != null).Tag);
                 var item = ((List<Dictionary<string, object>>)Field("_tweaks")).First(t => Convert.ToString(t["id"]) == target);
@@ -647,9 +680,142 @@ internal static class NativeUiSelfCheck
                 result.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 PumpUntil(() => Field("_pendingSearchId") == null, 10);
                 Check(!Object.ReferenceEquals(page, scroll.Content) && (string)Field("_tweakSearchText") == "" && Descendants((DependencyObject)scroll.Content).Any(e => e.Uid == "motion-card" && Convert.ToString(e.Tag) == target && e.Visibility == Visibility.Visible), "global search opens its target in the current tab after clearing the filter");
+                ((TextBox)Field("_omniboxInput")).Text = "Tema oscuro";
+                var prefResult = ((IList)Field("_omniboxItems")).Cast<Button>().First(b => System.Windows.Automation.AutomationProperties.GetName(b).StartsWith("Tema oscuro."));
+                prefResult.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var dark = Descendants((DependencyObject)scroll.Content).First(e => Convert.ToString(e.Tag) == "pref_dark_mode");
+                bool brought = false;
+                dark.RequestBringIntoView += (s, e) => brought = true;
+                PumpUntil(() => Field("_pendingSearchId") == null, 10);
+                Check(brought && dark.IsVisible, "Ctrl+K opens Tema oscuro inside the untagged preferences card and clears navigation");
+                SetField("_restartScheduled", true);
+                SetField("_tweakSearchText", "zzzz-no-match");
+                Call("RenderCurrentTab");
+                scroll.UpdateLayout();
+                Check(Descendants((DependencyObject)scroll.Content).OfType<Button>().Any(b => Convert.ToString(b.Content) == "Cancelar el reinicio" && b.IsVisible), "restart cancellation remains visible through a filter with no matches");
+                SetField("_restartScheduled", false);
                 host.RootVisual = null;
             }
             _window.Content = root;
+        }
+        finally { _window.Close(); _window = saved; }
+    }
+
+    private static void CheckSectionLayout()
+    {
+        Window saved = _window;
+        _window = (Window)Activator.CreateInstance(_type, new object[] { Path.Combine(Path.GetTempPath(), "blackwall-sections-test.json") });
+        try
+        {
+            PrepareOffscreenWindow();
+            foreach (string module in new[] { "apps", "monitor", "safety", "hardware", "tweaks" }) MarkLoaded(module);
+            SetField("_hardware", HardwareFixture(false));
+            var scroll = (ScrollViewer)Field("_mainScroll");
+            Func<DependencyObject> page = () => (DependencyObject)scroll.Content;
+            Func<string, Button> button = label => Descendants(page()).OfType<Button>().First(b => Equals(b.Content, label));
+            Call("SwitchTab", "apps");
+            var software = Descendants(page()).ToList();
+            var startup = software.OfType<Expander>().FirstOrDefault();
+            Check(startup != null && Equals(startup.Header, "Programas de inicio") && !startup.IsExpanded &&
+                software.FindIndex(e => e is TextBlock && ((TextBlock)e).Text == "Instalador de software") < software.IndexOf(startup),
+                "Software opens with the install catalog first and startup collapsed");
+            startup.IsExpanded = true;
+            Call("RenderCurrentTab");
+            startup = Descendants(page()).OfType<Expander>().Single();
+            Check(startup.IsExpanded, "startup stays expanded when Software rebuilds");
+            startup.IsExpanded = false;
+            Call("RenderCurrentTab");
+            Check(!Descendants(page()).OfType<Expander>().Single().IsExpanded, "startup stays collapsed when Software rebuilds");
+
+            Call("SwitchTab", "safety");
+            var restore = button("Crear punto de restauración");
+            button("Restaurar sistema");
+            var safetyText = Descendants(page()).OfType<TextBlock>().Select(t => t.Text).ToList();
+            Check(restore.FontSize > button("Restaurar sistema").FontSize &&
+                safetyText.Any(t => t.Contains("archivo .reg")) &&
+                safetyText.Any(t => t.StartsWith("Revertir cambios de Blackwall")), "Seguridad separates the main restore-point action, registry copies and Blackwall undo");
+
+            Call("SwitchTab", "winutil");
+            var header = Descendants(page()).OfType<Border>().First(b => b.Child is StackPanel &&
+                ((StackPanel)b.Child).Children.OfType<TextBlock>().Any(t => t.Text == "WinUtil"));
+            Check(Descendants(header).Contains((TextBox)Field("_sectionSearch")) &&
+                Descendants(header).OfType<Button>().Any(b => Equals(b.Content, "Mínimo")),
+                "WinUtil groups profiles and search in its summary card");
+
+            Call("SwitchTab", "hardware");
+            var hardwarePage = page();
+            _window.Show();
+            var activeKey = (DependencyPropertyKey)typeof(Window).GetField("IsActivePropertyKey", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+            _window.SetValue(activeKey, true);
+            SetField("_reduceMotion", false);
+            Call("UpdateAmbientMotion");
+            var dashboardEdge = (RotateTransform)Field("_dashboardEdgeRotation");
+            var scanEdge = (RotateTransform)Field("_scanEdgeRotation");
+            Check(!dashboardEdge.HasAnimatedProperties && !scanEdge.HasAnimatedProperties, "Hardware edges stay still before a rescan");
+            var source = new TaskCompletionSource<int>();
+            Task scan = Read("hardware", "Auditoría de hardware", () => source.Task);
+            Check(Object.ReferenceEquals(hardwarePage, page()) && Activity.VerticalAlignment == VerticalAlignment.Bottom &&
+                ((TextBlock)Field("_activityTitle")).Text == "Detectando el equipo…",
+                "a rescan keeps the hardware cards and uses a single progress notice away from the center");
+            Check(!SystemParameters.ClientAreaAnimation || (dashboardEdge.HasAnimatedProperties && scanEdge.HasAnimatedProperties),
+                "Hardware edges animate during the rescan when motion is enabled");
+            source.SetResult(0);
+            PumpUntil(() => scan.IsCompleted);
+            Check(Activity.Visibility == Visibility.Collapsed && !dashboardEdge.HasAnimatedProperties && !scanEdge.HasAnimatedProperties,
+                "hardware audit completion removes the notice and stops the edge");
+
+            var footer = Descendants((DependencyObject)_window.Content).OfType<Button>().Single(b => Equals(b.Content, "Actividad ↗"));
+            footer.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var activityPage = page();
+            var rows = (ItemsControl)Field("_activityLogRows");
+            Check((string)Field("_activeTab") == "monitor" && rows != null &&
+                ((Dictionary<string, Button>)Field("_navButtons")).Values.Count(b => b.FontWeight == FontWeights.Bold) == 1,
+                "the footer opens the full Activity page through the single active navigation entry");
+            footer.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(Object.ReferenceEquals(activityPage, page()), "using the footer again preserves the live Activity page");
+            Check(double.IsNaN(rows.Height) && rows.MaxHeight == 320, "the virtualized log can shrink and is capped at 320 DIP");
+            rows.Measure(new Size(720, double.PositiveInfinity));
+            Check(rows.DesiredSize.Height < 320, "a short log measures at its content height");
+        }
+        finally { _window.Close(); _window = saved; }
+    }
+
+    private static void CheckInitialReadRecovery()
+    {
+        Window saved = _window;
+        _window = (Window)Activator.CreateInstance(_type, new object[] { Path.Combine(Path.GetTempPath(), "blackwall-read-recovery-test.json") });
+        try
+        {
+            PrepareOffscreenWindow();
+            var scroll = (ScrollViewer)Field("_mainScroll");
+            Func<string, bool> title = text => Descendants((DependencyObject)scroll.Content).OfType<TextBlock>().Any(t => t.Text == text);
+            Func<string, bool> action = label => Descendants((DependencyObject)scroll.Content).OfType<Button>().Any(b => Equals(b.Content, label) && b.IsEnabled);
+            Func<Task> fail = () => { throw new InvalidOperationException("E_TEST_INITIAL_READ"); };
+
+            SetField("_activeTab", "winutil");
+            Task tweaks = Read("tweaks", "Ajustes de Windows", fail);
+            PumpUntil(() => tweaks.IsCompleted);
+            bool winUtilRecovery = title("Lectura interrumpida") && action("Intentar de nuevo") && !title("WinUtil");
+
+            Errors.Remove("tweaks");
+            Errors["winutil"] = "E_TEST_INITIAL_READ";
+            Call("RenderCurrentTab");
+            bool winUtilTabRecovery = title("Lectura interrumpida") && action("Intentar de nuevo");
+            Errors.Remove("winutil");
+
+            SetField("_activeTab", "hardware");
+            var source = new TaskCompletionSource<int>();
+            Task scan = Read("hardware", "Auditoría de hardware", () => source.Task);
+            Call("RenderCurrentTab");
+            Check(!action("Re-escanear") && !title("No se pudo completar la auditoría de hardware."), "initial hardware loading keeps recovery content out of the page");
+            source.SetException(new InvalidOperationException("E_TEST_INITIAL_READ"));
+            PumpUntil(() => scan.IsCompleted);
+            bool hardwareRecovery = title("No se pudo completar la auditoría de hardware.") && action("Re-escanear");
+            ((Button)Field("_activityDismiss")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            bool hardwareAfterDismiss = Activity.Visibility == Visibility.Collapsed && action("Re-escanear");
+            Check(winUtilRecovery && winUtilTabRecovery && hardwareRecovery && hardwareAfterDismiss,
+                "initial read recovery: WinUtil module=" + winUtilRecovery + ", WinUtil tab=" + winUtilTabRecovery +
+                ", Hardware error=" + hardwareRecovery + ", Hardware after dismiss=" + hardwareAfterDismiss);
         }
         finally { _window.Close(); _window = saved; }
     }
@@ -711,13 +877,19 @@ internal static class NativeUiSelfCheck
         PumpUntil(() => !(bool)Field("_logFlushQueued"));
         var entries = ((IList)Field("_activityLog")).Cast<object>().ToList();
         Func<object, string, string> member = (o, n) => Convert.ToString(o.GetType().GetField(n).GetValue(o));
-        Check(rows.Items.Count == before + 2 && member(entries[entries.Count - 1], "Message") == "PERF_TEST_SECOND" && member(entries[entries.Count - 1], "Level") == "error", "log rows append in place with level from the legacy tag");
+        // Earlier batch checks can already have filled the 200 visible rows. Verify both new rows even at capacity.
+        var tail = rows.Items.Cast<object>().Skip(Math.Max(0, rows.Items.Count - 2)).Select(row => (string)row.GetType().GetProperty("Message").GetValue(row));
+        Check(rows.Items.Count == Math.Min(200, before + 2) && tail.SequenceEqual(new[] { "PERF_TEST_FIRST", "PERF_TEST_SECOND" })
+            && member(entries[entries.Count - 1], "Message") == "PERF_TEST_SECOND" && member(entries[entries.Count - 1], "Level") == "error", "log rows append in place with level from the legacy tag");
         for (int i = 0; i < 700; i++) _type.GetMethod("AppendLog", Private, null, new[] { typeof(string), typeof(string), typeof(string) }, null).Invoke(_window, new object[] { "bulk " + i, "info", "Sistema" });
         PumpUntil(() => !(bool)Field("_logFlushQueued"));
         Check(((IList)Field("_activityLog")).Count == 500 && rows.Items.Count == 200, "activity log is bounded (500 kept, 200 rows shown)");
         // Wheel and touchpad over any part of the log (text or the empty space beside it) must scroll the log itself.
         var logScroll = (ScrollViewer)Field("_activityLogScroll");
-        rows.Measure(new Size(900, 320)); rows.Arrange(new Rect(0, 0, 900, 320)); rows.UpdateLayout();
+        rows.Measure(new Size(900, double.PositiveInfinity)); rows.Arrange(new Rect(0, 0, 900, rows.DesiredSize.Height)); rows.UpdateLayout();
+        int realized = Enumerable.Range(0, rows.Items.Count).Count(i => rows.ItemContainerGenerator.ContainerFromIndex(i) != null);
+        Check(Math.Abs(rows.ActualHeight - 320) < 0.1 && realized > 0 && realized < rows.Items.Count,
+            "a long log reaches the height cap and realizes only a subset of rows");
         logScroll.ScrollToEnd(); rows.UpdateLayout();
         var chain = _type.GetMethod("ChainWheelToPage", Private);
         var downAtEnd = new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, -120) { RoutedEvent = UIElement.PreviewMouseWheelEvent };
@@ -897,6 +1069,134 @@ internal static class NativeUiSelfCheck
         Call("UpdateMotionPreference");
     }
 
+    private static void CheckBentoAndTabCache()
+    {
+        Window saved = _window;
+        _window = (Window)Activator.CreateInstance(_type, new object[] { Path.Combine(Path.GetTempPath(), "blackwall-bento-test.json") });
+        try
+        {
+            PrepareOffscreenWindow();
+            foreach (string module in new[] { "hardware", "safety", "monitor", "apps", "tweaks" }) MarkLoaded(module);
+            var hardware = HardwareFixture(true);
+            hardware["memory"] = new Dictionary<string, object> { { "slots", new object[] {
+                new Dictionary<string, object> { { "occupied", true }, { "soldered", true }, { "capacityGb", 16 } },
+                new Dictionary<string, object> { { "occupied", false }, { "slotName", "DIMM 2" } }
+            } } };
+            hardware["systemVolume"] = new Dictionary<string, object> { { "sizeGb", 250 }, { "freeGb", 100 } };
+            hardware["battery"] = new Dictionary<string, object> { { "present", true }, { "chargePercent", 75 }, { "powerPlan", "Equilibrado" } };
+            SetField("_hardware", hardware);
+            SetField("_restorePointRecord", new Dictionary<string, object> { { "sequence", 42 }, { "created", "12:30" } });
+            SetField("_restorePointStatus", "ok");
+            Call("SwitchTab", "hardware");
+            var scroll = (ScrollViewer)Field("_mainScroll");
+            var page = (Grid)scroll.Content;
+            var controls = Descendants(page).ToList();
+            var grids = controls.OfType<Panel>().Where(g => g.GetType().Name == "AdaptiveCardGrid").ToList();
+            Check(grids.Count == 2 && grids[0].Children.Count == 4 && grids[1].Children.Count == 3 &&
+                controls.Count(c => c.GetType().Name == "MaterialCard") == 8, "Bento uses a hero, four main cards and three summary cards");
+            Check(!controls.OfType<TextBox>().Any() && controls.OfType<TextBlock>().Any(t => t.Text == "16 GB" && t.Cursor == Cursors.Hand) &&
+                controls.OfType<TextBlock>().Any(t => t.Text == "Soldada") && controls.OfType<TextBlock>().Any(t => t.Text == "Libre"),
+                "copyable RAM map distinguishes soldered memory from free slots");
+            var meterFractions = controls.OfType<Grid>().Where(g => g.Height == 7 && g.ColumnDefinitions.Count == 2).Select(g => g.ColumnDefinitions[0].Width.Value).ToList();
+            Check(meterFractions.Any(v => Math.Abs(v - .6) < .001) && meterFractions.Any(v => Math.Abs(v - .75) < .001),
+                "volume and battery meters show used and charged fractions");
+            Check(controls.OfType<Button>().Single(x => Equals(x.Content, "Re-escanear")).BorderBrush == Field("_scanEdgeBrush") &&
+                controls.OfType<Button>().Any(x => Equals(x.Content, "Exportar informe ▾")), "Bento retains the scan edge and export menu");
+            Call("SwitchTab", "safety");
+            Call("SwitchTab", "hardware");
+            Check(ReferenceEquals(scroll.Content, page), "returning to a clean tab reuses its wrapper");
+            Call("RenderCurrentTab");
+            Check(!ReferenceEquals(scroll.Content, page), "explicit render always replaces the cached wrapper");
+            Func<IEnumerable<string>> pageText = () => Descendants((Grid)scroll.Content).OfType<TextBlock>().Select(t => t.Text);
+            var cache = (IDictionary)Field("_cachedPages");
+            Check(cache.Contains("hardware") && cache.Contains("safety") && pageText().Contains("#42 · 12:30"),
+                "both restore point pages are cached before the Ceito check");
+            var verification = new TaskCompletionSource<string>();
+            SetField("_checkRestorePoint", new Func<Task<string>>(() => verification.Task));
+            Call("SwitchTab", "ceito");
+            Descendants((Grid)scroll.Content).OfType<Button>().Single(b => Equals(b.Content, "Siguiente")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            verification.SetResult("deleted");
+            PumpUntil(() => (string)Field("_ceitoRestoreStatus") == "deleted");
+            Check(!cache.Contains("hardware") && !cache.Contains("safety"), "Ceito evicts both pages when the verified point disappears");
+            Call("SwitchTab", "hardware");
+            Check(pageText().Contains("Punto eliminado"), "Hardware no longer presents the deleted point as verified");
+            string deletedMd = (string)Call("RenderReportMarkdown", Call("BuildHardwareReport", true));
+            Check(deletedMd.Contains("Eliminado (#42"), "Markdown export marks a deleted restore point as Eliminado instead of verified");
+            Call("SwitchTab", "safety");
+            Check(pageText().Any(t => t.Contains("#42") && t.Contains("ya no está en Windows")), "Safety warns about the deleted point");
+            SetField("_checkRestorePoint", new Func<Task<string>>(() => Task.FromResult("ok")));
+            var watch = (Task)Call("WatchRestorePointAsync");
+            PumpUntil(() => watch.IsCompleted);
+            Check(!watch.IsFaulted && !cache.Contains("hardware") && pageText().Any(t => t.StartsWith("Punto verificado: #42")),
+                "a new check refreshes the visible Safety page and evicts the stale Hardware page");
+            Call("SwitchTab", "hardware");
+            var pending = new TaskCompletionSource<string>();
+            SetField("_checkRestorePoint", new Func<Task<string>>(() => pending.Task));
+            watch = (Task)Call("WatchRestorePointAsync");
+            var replacement = new Dictionary<string, object> { { "sequence", 43 }, { "created", "12:45" } };
+            Call("SetRestorePointState", replacement, "ok", null);
+            Check(!cache.Contains("hardware") && !cache.Contains("safety"), "a replacement record evicts both pages even when its status is unchanged");
+            pending.SetResult("deleted");
+            PumpUntil(() => watch.IsCompleted);
+            Check(!watch.IsFaulted && (string)Field("_restorePointStatus") == "ok" && ReferenceEquals(Field("_restorePointRecord"), replacement),
+                "a delayed check cannot mark the replacement point as deleted");
+
+            var memory = (Dictionary<string, object>)hardware["memory"];
+            memory["totalGb"] = 15.86;
+            var second = new Dictionary<string, object> { { "occupied", true }, { "slotName", "DIMM 2" }, { "capacityGb", 0 } };
+            memory["slots"] = new object[] {
+                new Dictionary<string, object> { { "occupied", true }, { "slotName", "DIMM 1" }, { "capacityGb", 8 } },
+                second, new Dictionary<string, object> { { "occupied", false }, { "slotName", "DIMM 3" }, { "capacityGb", 0 } }
+            };
+            Call("RenderCurrentTab");
+            Check(pageText().Any(t => t.StartsWith(Convert.ToString(memory["totalGb"]) + " GB ")) &&
+                pageText().Contains("8 GB") && pageText().Contains("Capacidad n/d") && !pageText().Contains("0 GB") && pageText().Contains("Libre"),
+                "incomplete DIMM data uses visible RAM and distinguishes an unknown capacity from a free slot");
+            string partialMemMd = (string)Call("RenderReportMarkdown", Call("BuildHardwareReport", true));
+            Check(partialMemMd.Contains("| DIMM 2 |  | Ocupada | — |") && !partialMemMd.Contains("| 0 GB |"),
+                "Markdown export prints — instead of 0 GB for an occupied DIMM with unknown capacity");
+            second["capacityGb"] = 8;
+            Call("RenderCurrentTab");
+            Check(pageText().Any(t => t.StartsWith("16 GB ")), "complete occupied DIMMs override visible RAM even with a free slot");
+            Call("UpdateThemeBrushes");
+            Check(((IDictionary)Field("_cachedPages")).Count == 0, "theme changes discard cached pages");
+            Call("SwitchTab", "apps");
+            var incomplete = scroll.Content;
+            Call("SwitchTab", "safety");
+            Call("SwitchTab", "apps");
+            Check(!ReferenceEquals(incomplete, scroll.Content), "interrupted progressive pages are never reused");
+            PumpUntil(() => ((ICollection)Field("_deferredCards")).Count == 0);
+            var apps = scroll.Content;
+            var search = Field("_sectionSearch");
+            Call("SwitchTab", "monitor");
+            var log = (ItemsControl)Field("_activityLogRows");
+            Descendants((Grid)scroll.Content).OfType<Button>().Single(x => Equals(x.Content, "Errores y avisos")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(ReferenceEquals(log, Field("_activityLogRows")) && (string)Field("_activityFilter") == "problems", "log filters update the existing virtualized list");
+            Call("SwitchTab", "apps");
+            Check(ReferenceEquals(apps, scroll.Content) && ReferenceEquals(search, Field("_sectionSearch")) && Field("_activityLogRows") == null,
+                "cached software restores the search field and detaches activity references");
+            Call("SwitchTab", "monitor");
+            Check(ReferenceEquals(log, Field("_activityLogRows")), "returning to Activity reattaches the live log");
+            var root = (FrameworkElement)_window.Content;
+            _window.Content = null;
+            using (var host = new HwndSource(new HwndSourceParameters("Blackwall cached navigation") { Width = 1100, Height = 720, PositionX = -12000, PositionY = -12000, WindowStyle = unchecked((int)0x90000000) }))
+            {
+                host.RootVisual = root;
+                PumpUntil(() => scroll.IsLoaded);
+                Call("SwitchTab", "safety");
+                Call("SwitchTab", "apps");
+                PumpUntil(() => ReferenceEquals(scroll.Content, apps));
+                Check((string)Field("_lastRenderedTab") == "apps" && ReferenceEquals(search, Field("_sectionSearch")), "rapid cached switches mount only the final destination");
+                host.RootVisual = null;
+            }
+            _window.Content = root;
+            Task read = Read("hardware", "Prueba", () => Task.FromResult(0));
+            PumpUntil(() => read.IsCompleted);
+            Check(!((IDictionary)Field("_cachedPages")).Contains("apps"), "completed hardware reads invalidate dependent pages");
+        }
+        finally { _window.Close(); _window = saved; }
+    }
+
     private static void CheckCpuCacheMb()
     {
         MethodInfo format = _type.GetMethod("FormatCpuCacheMb", BindingFlags.Static | BindingFlags.NonPublic);
@@ -914,11 +1214,204 @@ internal static class NativeUiSelfCheck
             hardware["cpu"] = new Dictionary<string, object> { { "l2CacheKb", 3072 }, { "l3CacheKb", 1280 } };
             SetField("_hardware", hardware);
             var view = (DependencyObject)Call("BuildHardwareView");
-            Check(Descendants(view).OfType<TextBox>().Any(t => t.Text == "3 MB / 1,25 MB"), "CPU card displays cache in MB");
+            Check(Descendants(view).OfType<TextBlock>().Any(t => t.Text == "3 MB / 1,25 MB"), "CPU card displays cache in MB");
             Check(((string)Call("RenderHardwareReport", "txt", false)).Contains("3 MB / 1,25 MB"), "hardware report displays cache in MB");
         }
         finally { Thread.CurrentThread.CurrentCulture = culture; SetField("_hardware", saved); }
     }
+
+    // Processor-specific warnings for Máximo rendimiento and Power Throttling, and the per-pass powercfg memo.
+    private static void CheckCpuWarningsAndPowerMemo()
+    {
+        MethodInfo cpuWarning = _type.GetMethod("CpuWarning", BindingFlags.Static | BindingFlags.NonPublic);
+        Func<string, string, int, int, string> warn = (id, cpu, cores, threads) => (string)cpuWarning.Invoke(null, new object[] { id, cpu, cores, threads });
+        const string plan = "desktop_ultimate_performance_plan", throttle = "ceito_power_throttling_off";
+        const string x3d = "AMD Ryzen 9 7950X3D 16-Core Processor", raptor = "13th Gen Intel(R) Core(TM) i9-13900K", arrow = "Intel(R) Core(TM) Ultra 9 285K";
+        Check((warn(plan, x3d, 16, 32) ?? "").Contains("Equilibrado") && warn(plan, "AMD Ryzen 9 9900X3D 12-Core Processor", 12, 24) != null && warn(throttle, x3d, 16, 32) == null,
+            "Máximo rendimiento warns on dual-CCD Ryzen 9 X3D, where AMD recommends Balanced");
+        Check(warn(plan, "AMD Ryzen 7 7800X3D 8-Core Processor", 8, 16) == null && warn(plan, "AMD Ryzen 9 7950X 16-Core Processor", 16, 32) == null, "single-CCD X3D and non-X3D Ryzen get no plan warning");
+        Check(warn(plan, raptor, 24, 32) != null && (warn(throttle, raptor, 24, 32) ?? "").Contains("eficiencia") && warn(plan, arrow, 24, 24) != null && warn(throttle, arrow, 24, 24) != null,
+            "hybrid Intel (P/E-cores, Core Ultra too) is warned on Máximo rendimiento and Power Throttling");
+        Check(warn(plan, "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz", 8, 8) == null && warn(throttle, "Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz", 8, 16) == null && warn(throttle, "12th Gen Intel(R) Core(TM) i3-12100", 4, 8) == null
+            && warn("ceito_visual_effects_fast", raptor, 24, 32) == null && warn(plan, null, 0, 0) == null, "non-hybrid Intel, unknown CPUs and other tweaks get no CPU warning");
+        object savedHardware = Field("_hardware");
+        try
+        {
+            var hardware = HardwareFixture(false);
+            hardware["cpu"] = new Dictionary<string, object> { { "name", raptor }, { "physicalCores", 24 }, { "logicalThreads", 32 } };
+            SetField("_hardware", hardware);
+            var tweak = ((List<Dictionary<string, object>>)Field("_tweaks")).First(t => Convert.ToString(t["id"]) == throttle);
+            string shown = (string)Call("TweakWarning", tweak);
+            Check(shown.StartsWith(Convert.ToString(tweak["riskWarning"])) && shown.Contains("núcleos de eficiencia"), "the CPU warning augments the catalog precaution");
+            var card = (FrameworkElement)Call("BuildTweakCard", tweak);
+            var dialog = (Window)Call("CreateApplyPreviewDialog", "Confirmar", new List<Dictionary<string, object>> { tweak }, new Action<List<Dictionary<string, object>>>(selected => { }));
+            try
+            {
+                foreach (var surface in new[] { card, (FrameworkElement)dialog.Content })
+                {
+                    var warning = Descendants(surface).OfType<TextBlock>().Single(t => t.Text.Contains(shown));
+                    Check(warning.TextWrapping == TextWrapping.Wrap && warning.FontSize >= 12 && warning.TextTrimming == TextTrimming.None,
+                        "the full CPU warning wraps at a readable size on the card and confirmation dialog");
+                }
+            }
+            finally { dialog.Close(); }
+        }
+        finally { SetField("_hardware", savedHardware); }
+
+        FieldInfo pass = _type.GetField("_powercfgPass", BindingFlags.Static | BindingFlags.NonPublic);
+        const string guid = "11111111-2222-3333-4444-555555555555";
+        pass.SetValue(null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+            { "/getactivescheme", "Power Scheme GUID: " + guid + "  (Prueba)" },
+            { "/qh " + guid + " SUB_PROCESSOR PROCTHROTTLEMAX", "Current AC Power Setting Index: 0x00000064\r\nCurrent DC Power Setting Index: 0x00000032" } });
+        try
+        {
+            Check((string)Call("ActiveSchemeGuid") == guid && (long)Call("ReadPowerIndex", guid, "SUB_PROCESSOR", "PROCTHROTTLEMAX", true) == 100 && (long)Call("ReadPowerIndex", guid, "SUB_PROCESSOR", "PROCTHROTTLEMAX", false) == 50,
+                "one pass reuses powercfg answers: the active plan, and AC and DC from the same /qh");
+        }
+        finally { pass.SetValue(null, null); }
+        MethodInfo withPass = _type.GetMethod("WithPowercfgPass", BindingFlags.Static | BindingFlags.NonPublic).MakeGenericMethod(typeof(bool));
+        bool inside = false;
+        try { withPass.Invoke(null, new object[] { new Func<bool>(() => { inside = pass.GetValue(null) != null; throw new InvalidOperationException("pasada fallida"); }) }); }
+        catch (TargetInvocationException) { }
+        Check(inside && pass.GetValue(null) == null, "the powercfg memo only lives during its pass and is dropped even when the pass fails");
+
+        Check(warn(throttle, "12th Gen Intel(R) Core(TM) i7-12700K", 12, 12) != null && warn(plan, "13th Gen Intel(R) Core(TM) i9-13900K", 24, 24) != null
+            && warn(throttle, "12th Gen Intel(R) Core(TM) i5-12400", 6, 6) == null, "a 12th–14th gen hybrid Intel with Hyper-Threading off is still warned; a P-core-only i5 is not");
+        Check(warn(plan, "AMD Ryzen 9 7945HX3D with Radeon Graphics", 16, 32) != null && warn(plan, "AMD Ryzen 9 PRO 7945X3D", 16, 32) != null, "Ryzen 9 X3D with intermediate suffixes (HX3D, PRO) is detected");
+        Check((warn(throttle, raptor, 24, 32) ?? "").Contains("probablemente"), "the Power Throttling impact on E-cores is worded as likely, not absolute");
+
+        var counts = new Dictionary<string, int>();
+        FieldInfo reader = _type.GetField("_powercfgReader", BindingFlags.Instance | BindingFlags.NonPublic);
+        object savedReader = reader.GetValue(_window);
+        reader.SetValue(_window, new Func<string, string>(a =>
+        {
+            counts[a] = (counts.ContainsKey(a) ? counts[a] : 0) + 1;
+            return a == "/getactivescheme" ? "Power Scheme GUID: " + guid + "  (Prueba)" : "Current AC Power Setting Index: 0x00000064\r\nCurrent DC Power Setting Index: 0x00000032";
+        }));
+        string qh = "/qh " + guid + " SUB_PROCESSOR PROCTHROTTLEMAX";
+        Func<bool> readAll = () => { Call("ActiveSchemeGuid"); Call("ActiveSchemeGuid"); Call("ReadPowerIndex", guid, "SUB_PROCESSOR", "PROCTHROTTLEMAX", true); Call("ReadPowerIndex", guid, "SUB_PROCESSOR", "PROCTHROTTLEMAX", false); return true; };
+        try
+        {
+            withPass.Invoke(null, new object[] { readAll });
+            Check(counts["/getactivescheme"] == 1 && counts[qh] == 1, "one pass runs each powercfg read exactly once (counted at the injected reader)");
+            withPass.Invoke(null, new object[] { readAll });
+            Check(counts["/getactivescheme"] == 2 && counts[qh] == 2, "the next pass reads powercfg again instead of reusing a stale answer");
+            object outer = null, afterInner = null, afterFailedInner = null;
+            withPass.Invoke(null, new object[] { new Func<bool>(() =>
+            {
+                outer = pass.GetValue(null);
+                withPass.Invoke(null, new object[] { new Func<bool>(() => pass.GetValue(null) != outer) });
+                afterInner = pass.GetValue(null);
+                try { withPass.Invoke(null, new object[] { new Func<bool>(() => { throw new InvalidOperationException("interna"); }) }); } catch (TargetInvocationException) { }
+                afterFailedInner = pass.GetValue(null);
+                return true;
+            }) });
+            Check(outer != null && ReferenceEquals(outer, afterInner) && ReferenceEquals(outer, afterFailedInner) && pass.GetValue(null) == null, "a nested powercfg pass hands the outer memo back, even when it fails, and nothing is left afterwards");
+        }
+        finally { reader.SetValue(_window, savedReader); pass.SetValue(null, null); }
+    }
+
+    // Review fixes: retired tweaks whose values equal Windows' defaults, safe service control and the Widgets policy from 1.4.7.
+    private static void CheckReviewedEngineFixes()
+    {
+        var tweaks = (List<Dictionary<string, object>>)Field("_tweaks");
+        Func<string, Dictionary<string, object>> tweak = id => tweaks.First(t => Convert.ToString(t["id"]) == id);
+
+        // debloat_remote_registry_diag: apply == undo == Windows' default (4, 3, 3). Mirrored in a throwaway HKCU key.
+        string testKey = @"Software\BlackwallSelfCheck\" + Guid.NewGuid().ToString("N");
+        Func<string, int, Dictionary<string, object>> dword = (name, value) => new Dictionary<string, object> { { "type", "reg_dword" }, { "hive", "HKCU" }, { "key", testKey }, { "name", name }, { "value", value } };
+        var real = tweak("debloat_remote_registry_diag");
+        Func<object, List<Dictionary<string, object>>> opsOf = o => ((IEnumerable)o).Cast<Dictionary<string, object>>().ToList();
+        Check(GetBoolOf(real, "retired") && opsOf(real["applyOps"]).Where(o => Convert.ToString(o["type"]) == "reg_dword").Select(o => Convert.ToInt32(o["value"])).SequenceEqual(new[] { 4, 3, 3 })
+            && opsOf(real["undoOps"]).Select(o => Convert.ToInt32(o["value"])).SequenceEqual(new[] { 4, 3, 3 }), "debloat_remote_registry_diag is retired and its values equal Windows' defaults (4, 3, 3)");
+        var mirror = new Dictionary<string, object> { { "id", "test-remote-registry" }, { "title", "Prueba" }, { "retired", true },
+            { "applyOps", new object[] { dword("RemoteRegistry", 4), dword("WdiSystemHost", 3), dword("WdiServiceHost", 3), new Dictionary<string, object> { { "type", "service_stop" }, { "name", "RemoteRegistry" } } } },
+            { "undoOps", new object[] { dword("RemoteRegistry", 4), dword("WdiSystemHost", 3), dword("WdiServiceHost", 3) } } };
+        try
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(testKey))
+            {
+                k.SetValue("RemoteRegistry", 4, Microsoft.Win32.RegistryValueKind.DWord);
+                k.SetValue("WdiSystemHost", 3, Microsoft.Win32.RegistryValueKind.DWord);
+                k.SetValue("WdiServiceHost", 3, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+            Check(!(bool)Call("IsTweakActive", mirror, null) && !(bool)Call("IsTweakTouched", mirror, null), "debloat_remote_registry_diag on Windows defaults (4, 3, 3) is neither active nor touched, so it cannot loop in «Restablecer todo»");
+            var current = new Dictionary<string, object>(mirror); current.Remove("retired");
+            Check((bool)Call("IsTweakActive", current, null), "a current tweak whose only purpose is a value equal to Windows' (hibernation on) still reads as active");
+            current["id"] = "laptop_hibernation_fast_boot";
+            Check(!(bool)Call("IsTweakActive", current, null), "Windows defaults alone never claim compact hibernation");
+            current["id"] = "debloat_onedrive_autostart";
+            current["applyOps"] = new[] { new Dictionary<string, object> { { "type", "reg_delete" }, { "hive", "HKCU" }, { "key", testKey }, { "name", "OneDrive" } } };
+            Check(!(bool)Call("IsTweakActive", current, null), "absent OneDrive without a journal is not a Blackwall change");
+        }
+        finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(testKey, false); }
+        var hibernation = tweak("laptop_hibernation_fast_boot");
+        Check(!GetBoolOf(hibernation, "retired") && opsOf(hibernation["applyOps"]).Count(o => Convert.ToString(o["type"]) == "reg_dword") == 1, "laptop_hibernation_fast_boot keeps the single-value shape the fallback covers");
+
+        // Services: absent vs unreadable, pending states inside one deadline, access denied, timeout and dependents.
+        MethodInfo missing = _type.GetMethod("IsServiceMissing", BindingFlags.Static | BindingFlags.NonPublic);
+        Func<Exception, bool> isMissing = ex => (bool)missing.Invoke(null, new object[] { ex });
+        Check(isMissing(new InvalidOperationException("no existe", new System.ComponentModel.Win32Exception(1060))) && !isMissing(new InvalidOperationException("acceso denegado", new System.ComponentModel.Win32Exception(5)))
+            && !isMissing(new InvalidOperationException("ilegible")), "only ERROR_SERVICE_DOES_NOT_EXIST counts as an absent service; access denied or an unreadable state does not");
+        MethodInfo within = _type.GetMethod("StartServiceWithin", BindingFlags.Static | BindingFlags.NonPublic);
+        var log = new List<string>();
+        Func<System.ServiceProcess.ServiceControllerStatus[], Action, Action<System.ServiceProcess.ServiceControllerStatus, TimeSpan>, TimeSpan, Exception> startWith = (seq, onStart, onWait, budget) =>
+        {
+            int i = 0; log.Clear();
+            Func<System.ServiceProcess.ServiceControllerStatus> status = () => seq[Math.Min(i++, seq.Length - 1)];
+            try { within.Invoke(null, new object[] { "Prueba", status, onStart, onWait, budget }); return null; }
+            catch (TargetInvocationException ex) { return ex.InnerException; }
+        };
+        Action start = () => log.Add("start");
+        Action<System.ServiceProcess.ServiceControllerStatus, TimeSpan> wait = (target, left) => log.Add("wait " + target + (left > TimeSpan.Zero && left <= TimeSpan.FromSeconds(30) ? "" : " fuera de plazo"));
+        var thirty = TimeSpan.FromSeconds(30);
+        Check(startWith(new[] { System.ServiceProcess.ServiceControllerStatus.StopPending, System.ServiceProcess.ServiceControllerStatus.Stopped }, start, wait, thirty) == null
+            && log.SequenceEqual(new[] { "wait Stopped", "start", "wait Running" }), "a StopPending service is waited to Stopped before Start(), then to Running, inside 30 s");
+        Check(startWith(new[] { System.ServiceProcess.ServiceControllerStatus.StartPending }, start, wait, thirty) == null && log.SequenceEqual(new[] { "wait Running" }), "a StartPending service is only waited to Running, never started twice");
+        Check(startWith(new[] { System.ServiceProcess.ServiceControllerStatus.Running }, start, wait, thirty) == null && log.Count == 0, "a running service is left alone");
+        Check(startWith(new[] { System.ServiceProcess.ServiceControllerStatus.Paused }, () => log.Add("continue"), wait, thirty) == null && log.SequenceEqual(new[] { "continue", "wait Running" }), "paused service resumes and waits for Running");
+        Check(startWith(new[] { System.ServiceProcess.ServiceControllerStatus.Stopped }, () => { throw new System.ComponentModel.Win32Exception(1060); }, wait, thirty) == null, "a service removed during restore is tolerated");
+        var serviceConfig = _type.GetMethod("ServiceStartCommand", BindingFlags.Static | BindingFlags.NonPublic);
+        var serviceOp = new Dictionary<string, object> { { "hive", "HKLM" }, { "key", @"SYSTEM\CurrentControlSet\Services\DiagTrack" }, { "name", "Start" } };
+        Check(new[] { 2, 3, 4 }.Select(mode => (string)serviceConfig.Invoke(null, new object[] { serviceOp, mode, Microsoft.Win32.RegistryValueKind.DWord }))
+            .SequenceEqual(new[] { "config DiagTrack start= auto", "config DiagTrack start= demand", "config DiagTrack start= disabled" }), "SCM receives the exact persisted start type before a restart");
+        Exception denied = startWith(new[] { System.ServiceProcess.ServiceControllerStatus.Stopped }, () => { throw new InvalidOperationException("acceso denegado", new System.ComponentModel.Win32Exception(5)); }, wait, thirty);
+        Check(denied is InvalidOperationException && denied.Message.Contains("acceso denegado"), "access denied on Start() fails the restore, so the journal entry stays for a retry");
+        Exception late = startWith(new[] { System.ServiceProcess.ServiceControllerStatus.Stopped }, start, (target, left) => { throw new System.ServiceProcess.TimeoutException("plazo"); }, thirty);
+        Check(late is InvalidOperationException && late.Message.Contains("30 s"), "a service that misses the deadline fails with a clear 30 s message");
+        var budgets = new List<TimeSpan>();
+        startWith(new[] { System.ServiceProcess.ServiceControllerStatus.StopPending, System.ServiceProcess.ServiceControllerStatus.Stopped }, start, (target, left) => { budgets.Add(left); Thread.Sleep(80); }, TimeSpan.FromMilliseconds(50));
+        Check(budgets.Count == 2 && budgets[1] == TimeSpan.Zero, "the stop and start waits share one total deadline instead of 30 s each");
+        MethodInfo dependents = _type.GetMethod("ActiveUnmanagedDependents", BindingFlags.Static | BindingFlags.NonPublic);
+        var deps = new[] { "Activo", "Arrancando", "Parado", "Gestionado" }.Zip(new[] { System.ServiceProcess.ServiceControllerStatus.Running, System.ServiceProcess.ServiceControllerStatus.StartPending,
+            System.ServiceProcess.ServiceControllerStatus.Stopped, System.ServiceProcess.ServiceControllerStatus.Running }, (n, st) => new KeyValuePair<string, System.ServiceProcess.ServiceControllerStatus>(n, st)).ToList();
+        var canStop = _type.GetMethod("CanStopService", BindingFlags.Static | BindingFlags.NonPublic);
+        Check(new[] { System.ServiceProcess.ServiceControllerStatus.Paused, System.ServiceProcess.ServiceControllerStatus.PausePending }
+            .All(status => !(bool)canStop.Invoke(null, new object[] { status })), "paused or pausing service is not stopped");
+        deps.Add(new KeyValuePair<string, System.ServiceProcess.ServiceControllerStatus>("Paused", System.ServiceProcess.ServiceControllerStatus.Paused));
+        deps.Add(new KeyValuePair<string, System.ServiceProcess.ServiceControllerStatus>("ContinuePending", System.ServiceProcess.ServiceControllerStatus.ContinuePending));
+        var missingStart = new Dictionary<string, object>(serviceOp);
+        missingStart["key"] = @"SYSTEM\CurrentControlSet\Services\BlackwallMissing" + Guid.NewGuid().ToString("N");
+        missingStart["type"] = "reg_dword";
+        Check(((IList)Call("CaptureRestoreOps", missingStart)).Count == 0, "a missing service never creates a Start restore operation");
+        var orphan = new Dictionary<string, object>(serviceOp); orphan["type"] = "reg_delete";
+        Check(!(bool)Call("IsAllowedRestoreOp", orphan), "legacy journal cannot delete a service Start value");
+        var capturedServices = new List<Dictionary<string, object>> { serviceOp, new Dictionary<string, object> { { "type", "service_start" }, { "name", "DiagTrack" } }, missingStart };
+        _type.GetMethod("DiscardMissingService", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { capturedServices, "DiagTrack" });
+        Check(capturedServices.SequenceEqual(new[] { missingStart }), "1060 discards only the missing service and its pending restart");
+        var blocking = (List<string>)dependents.Invoke(null, new object[] { deps, new HashSet<string>(new[] { "gestionado" }, StringComparer.OrdinalIgnoreCase) });
+        Check(blocking.SequenceEqual(new[] { "Activo", "Arrancando", "Paused", "ContinuePending" }), "Stop() is skipped while a running or starting dependent outside the tweak would be stopped with it");
+
+        // AllowNewsAndInterests: 1.4.7 wrote it from debloat_bing_start_widgets; it now belongs to winutil_widgets only.
+        Func<Dictionary<string, object>, string, bool> touches = (t, key) => ((IEnumerable)t[key]).Cast<Dictionary<string, object>>().Any(o => Convert.ToString(o.ContainsKey("name") ? o["name"] : "") == "AllowNewsAndInterests");
+        var widgets = tweak("winutil_widgets"); var bing = tweak("debloat_bing_start_widgets");
+        var widgetsApply = opsOf(widgets["applyOps"]).Single(); var widgetsUndo = opsOf(widgets["undoOps"]).Single();
+        Check(!GetBoolOf(widgets, "retired") && Convert.ToString(widgetsApply["type"]) == "reg_dword" && Convert.ToInt32(widgetsApply["value"]) == 0 && Convert.ToString(widgetsUndo["type"]) == "reg_delete"
+            && Convert.ToString(widgetsUndo["name"]) == "AllowNewsAndInterests" && !touches(bing, "applyOps") && !touches(bing, "undoOps"),
+            "a 1.4.7 AllowNewsAndInterests=0 without journal shows and reverts through the visible Widgets tweak; Bing's revert never deletes a Widgets policy the user kept");
+    }
+
+    private static bool GetBoolOf(Dictionary<string, object> d, string key) { return d.ContainsKey(key) && d[key] is bool && (bool)d[key]; }
 
     private static void CheckAppxRemoval()
     {
@@ -939,8 +1432,17 @@ internal static class NativeUiSelfCheck
         Func<List<Dictionary<string, object>>> restores = () => changes().SelectMany(c => ((IEnumerable)c["restoreOps"]).Cast<Dictionary<string, object>>()).ToList();
         var installed = new HashSet<string>(); var provisioned = new HashSet<string>();
         var calls = new List<string>(); var installs = new List<string>();
-        string fail = null, inventoryOverride = null; bool partial = false, unreportedRemoval = false, wrongStoreId = false, appearAfterCapture = false; int queries = 0;
+        string fail = null, inventoryOverride = null; bool partial = false, unreportedRemoval = false, afterUnreadable = false, wrongStoreId = false, appearAfterCapture = false, failJoint = false; int queries = 0;
         var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+        Func<string, string, List<string>> quoted = (command, variable) =>
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(command, @"\" + variable + @" = @\(([^)]*)\)");
+            if (!m.Success) throw new InvalidOperationException("unsafe APPX query: " + command);
+            return System.Text.RegularExpressions.Regex.Matches(m.Groups[1].Value, "'([^']+)'").Cast<System.Text.RegularExpressions.Match>().Select(x => x.Groups[1].Value).ToList();
+        };
+        bool otherSidOnly = false;
+        Func<string, Dictionary<string, object>> state = n => new Dictionary<string, object> { { "currentUserInstalled", !otherSidOnly && installed.Contains(n) }, { "installed", installed.Contains(n) }, { "provisioned", provisioned.Contains(n) },
+            { "inventory", inventoryOverride ?? (installed.Contains(n) ? "package:" + n + ";registered:" + n + ":user" : "") + (provisioned.Contains(n) ? ";provisioned:" + n : "") } };
         Func<string, string, string> fake = (tool, command) =>
         {
             calls.Add(tool + " " + command);
@@ -954,20 +1456,37 @@ internal static class NativeUiSelfCheck
                 installs.Add(ids[id]); installed.Add(ids[id]); return "Installed";
             }
             if (tool != "powershell") throw new InvalidOperationException("unexpected tool: " + tool);
-            var match = System.Text.RegularExpressions.Regex.Match(command, @"\$name = '([^']+)'");
-            if (!match.Success || !names.Contains(match.Groups[1].Value) || !command.Contains("-AllUsers") || !command.Contains("Name -eq $name") || !command.Contains("DisplayName -eq $name"))
+            // One session reads (and removes) every package: the all-user and provisioned inventories are listed once.
+            var batch = quoted(command, "$names"); var remove = quoted(command, "$remove");
+            if (batch.Count == 0 || !batch.All(names.Contains) || !remove.All(batch.Contains) || !command.Contains("Get-AppxPackage -AllUsers -PackageTypeFilter Bundle,Main") || !command.Contains("Get-AppxProvisionedPackage -Online")
+                || !command.Contains("Name -eq $name") || !command.Contains("DisplayName -eq $name"))
                 throw new InvalidOperationException("unsafe APPX query: " + command);
-            string name = match.Groups[1].Value;
-            if (!command.Contains("Remove-Appx") && appearAfterCapture && name == names[0] && ++queries == 2) installed.Add(name);
-            if (!command.Contains("Remove-Appx")) return json.Serialize(new { installed = installed.Contains(name), provisioned = provisioned.Contains(name), inventory = inventoryOverride ?? (installed.Contains(name) ? "package:" + name + ";registered:" + name + ":user" : "") + (provisioned.Contains(name) ? ";provisioned:" + name : "") });
+            if (!command.Contains("Remove-Appx"))
+            {
+                if (remove.Count > 0) throw new InvalidOperationException("removal list without removal: " + command);
+                if (appearAfterCapture && batch.Contains(names[0]) && ++queries == 2) installed.Add(names[0]);
+                return json.Serialize(batch.ToDictionary(n => n, n => (object)state(n)));
+            }
             if (!command.Contains("Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop") || !command.Contains("Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop") || !command.Contains("-PackageTypeFilter Bundle,Main"))
                 throw new InvalidOperationException("incomplete APPX removal");
             string journal = File.ReadAllText((string)Field("_changesPath"));
-            if (!journal.Contains(name) || !journal.Contains("appx_install")) throw new InvalidOperationException("APPX removal was not journaled first");
-            bool removed = false;
-            if (fail != name || partial) removed = installed.Remove(name);
-            if (fail != name) removed = provisioned.Remove(name) || removed;
-            return json.Serialize(new { removed = unreportedRemoval ? false : removed, error = fail == name ? "acceso denegado" : "" });
+            if (remove.Count == 0 || remove.Any(n => !journal.Contains(n)) || !journal.Contains("appx_install")) throw new InvalidOperationException("APPX removal was not journaled first");
+            var result = new Dictionary<string, object>();
+            foreach (string name in batch)
+            {
+                var before = state(name);
+                bool removed = false;
+                if (remove.Contains(name))
+                {
+                    if (fail != name || partial) removed = installed.Remove(name);
+                    if (fail != name) removed = provisioned.Remove(name) || removed;
+                }
+                result[name] = new Dictionary<string, object> { { "before", before }, { "removed", unreportedRemoval ? false : removed }, { "error", fail == name && remove.Contains(name) ? "acceso denegado" : "" } };
+            }
+            // A joint session that dies after removing: PowerShell's own answer is lost.
+            if (failJoint && batch.Count > 1) throw new InvalidOperationException("la sesión conjunta se cerró");
+            foreach (string name in batch) if (!afterUnreadable) ((Dictionary<string, object>)result[name])["after"] = state(name); else ((Dictionary<string, object>)result[name])["error"] = "no se pudo leer el inventario final";
+            return json.Serialize(result);
         };
         Func<string[], Dictionary<string, object>> fixture = packages => new Dictionary<string, object> { { "id", "test-appx" }, { "title", "APPX de prueba" }, { "shortTitle", "APPX de prueba" }, { "section", "winutil" }, { "riskLevel", "medium" }, { "deviceScope", new[] { "laptop", "desktop" } },
             { "applyOps", packages.Select(n => op("appx_remove", n)).ToList() }, { "undoOps", new[] { op("appx_restore", "") } } };
@@ -1004,11 +1523,23 @@ internal static class NativeUiSelfCheck
             var selected = fixture(new[] { names[0], names[4], names[8] });
             Check(run(selected, true).Status == TaskStatus.RanToCompletion && installed.Count == 0 && provisioned.Count == 0, "APPX apply removes all-user registrations and provisioning, including provisioned-only apps");
             Check(restores().Select(o => Convert.ToString(o["name"])).OrderBy(n => n).SequenceEqual(new[] { names[0], names[8] }.OrderBy(n => n)) && restores().All(o => !(o.ContainsKey("pending") && (bool)o["pending"])), "APPX journal records only packages actually present and removed");
-            Check(calls.Count(c => c.Contains("Remove-AppxProvisionedPackage -Online")) == 2 && ((string)Call("VerifyOperation", op("appx_remove", names[0]))).Contains("verificado"), "APPX deprovisioning is called and absence is verified afterwards");
+            Check(calls.Count(c => c.StartsWith("powershell")) == 2 && calls.Count(c => c.Contains("Remove-AppxProvisionedPackage -Online")) == 1, "three APPX packages take two PowerShell sessions: one joint capture and one joint removal (was up to five per app)");
+            Check(((string)Call("VerifyOperation", op("appx_remove", names[0]))).Contains("verificado") && Field("_appxKnown") == null, "APPX absence is verified afterwards and the run's APPX state is not kept");
             Call("LoadJournal");
             Check(restores().Count == 2 && restores().All(o => (bool)Call("IsAllowedRestoreOp", o)), "APPX reinstall records survive journal validation and reload");
             Check((bool)Call("IsTweakTouched", selected, null) && (bool)Call("IsTweakActive", selected, null), "removed APPX packages stay revertible after a state refresh");
+            otherSidOnly = true;
+            Check(run(selected, false).IsFaulted && restores().Count == 2 && calls.Any(c => c.Contains("UserSecurityId -eq $sid")), "a Store registration for a different SID keeps the recovery journal");
+            otherSidOnly = false;
+            installs.Clear();
             Check(run(selected, false).Status == TaskStatus.RanToCompletion && installs.OrderBy(n => n).SequenceEqual(new[] { names[0], names[8] }.OrderBy(n => n)) && changes().Count == 0, "APPX revert reinstalls only the removed packages from msstore");
+
+            installs.Clear(); installed.Clear(); provisioned.Clear(); installed.Add(names[0]); provisioned.Add(names[8]); calls.Clear(); failJoint = true;
+            Check(run(selected, true).Status == TaskStatus.RanToCompletion && installed.Count == 0 && provisioned.Count == 0 && restores().Count == 2 && restores().All(o => !(bool)o["pending"])
+                && calls.Count(c => c.Contains("Remove-Appx")) == 3, "a joint APPX session that dies after removing falls back to one session per app and keeps every recovery record");
+            failJoint = false;
+            Check(run(selected, false).Status == TaskStatus.RanToCompletion && installs.OrderBy(n => n).SequenceEqual(new[] { names[0], names[8] }.OrderBy(n => n)) && changes().Count == 0, "APPX removed during a failed joint session is still reinstalled on revert");
+            installs.Clear(); installed.Clear(); provisioned.Clear();
 
             installed.Add(names[1]); provisioned.Add(names[1]); fail = names[1];
             var broken = fixture(new[] { names[1] });
@@ -1056,6 +1587,13 @@ internal static class NativeUiSelfCheck
             Check(run(broken, true).IsFaulted && !installed.Contains(names[1]) && restores().Count == 1, "an APPX cmdlet that removes a registration before throwing keeps recovery even without a success marker");
             fail = null; partial = false; unreportedRemoval = false;
             Check(run(broken, false).Status == TaskStatus.RanToCompletion && installs.SequenceEqual(new[] { names[1] }), "APPX recovery survives a cmdlet failure after partial progress");
+
+            changes().Clear(); Call("SaveJournal"); installs.Clear(); installed.Clear(); provisioned.Clear(); installed.Add(names[1]); provisioned.Add(names[1]); fail = names[1]; afterUnreadable = true;
+            Check(run(broken, true).IsFaulted && installed.Contains(names[1]) && restores().Count == 1 && (bool)restores()[0]["pending"],
+                "an unreadable final APPX inventory with nothing removed keeps the record pending instead of confirming a removal");
+            fail = null; afterUnreadable = false;
+            Check(run(broken, false).Status == TaskStatus.RanToCompletion && installs.Count == 0, "the pending record re-checks Windows on revert and reinstalls nothing that is still there");
+            changes().Clear(); Call("SaveJournal"); installed.Clear(); provisioned.Clear();
 
             var catalog = tweaks.FirstOrDefault(t => Convert.ToString(t["id"]) == "winutil_remove_microsoft_apps");
             Check(catalog != null && ((IEnumerable)catalog["applyOps"]).Cast<Dictionary<string, object>>().Select(o => Convert.ToString(o["name"])).SequenceEqual(names), "WinUtil catalog removes exactly the 17 approved apps, without Calculator or Xbox");
@@ -1134,6 +1672,8 @@ internal static class NativeUiSelfCheck
 
         MethodInfo soldered = _type.GetMethod("IsSolderedFormFactor", BindingFlags.Static | BindingFlags.NonPublic);
         Check((bool)soldered.Invoke(null, new object[] { 13 }) && !(bool)soldered.Invoke(null, new object[] { 12 }) && !(bool)soldered.Invoke(null, new object[] { 8 }), "SMD form factor 13 identifies soldered memory");
+        var cpuName = _type.GetMethod("ProcessorArchitectureName", BindingFlags.Static | BindingFlags.NonPublic);
+        Check((string)cpuName.Invoke(null, new object[] { 12 }) == "ARM64" && ((string)cpuName.Invoke(null, new object[] { 9 })).StartsWith("x64"), "processor architecture distinguishes ARM64 and x64");
 
         MethodInfo channelMode = _type.GetMethod("FormatChannelMode", BindingFlags.Static | BindingFlags.NonPublic);
         Check(((string)channelMode.Invoke(null, new object[] { 8, true })).Contains("soldada")
@@ -1170,7 +1710,8 @@ internal static class NativeUiSelfCheck
         UIElement safetyView = (UIElement)Call("BuildSafetyView");
         string safetyText = string.Join(" | ", Descendants(safetyView).OfType<TextBlock>().Select(t => t.Text));
         var safetyButtons = Descendants(safetyView).OfType<Button>().Select(b => Convert.ToString(b.Content)).ToList();
-        Check(!safetyText.Contains("SystemRestore") && safetyText.Contains("SRSetRestorePointW"), "safety view names the native SRSetRestorePointW API");
+        Check(!safetyText.Contains("SystemRestore") && Descendants(safetyView).OfType<Button>().Any(b => Equals(b.Content, "Crear punto de restauración") &&
+            Convert.ToString(b.ToolTip).Contains("SRSetRestorePointW")), "the Safety restore-point button names the native API in its tooltip");
         Check(safetyButtons.All(label => !label.Contains("\uD83E\uDE7A")), "safety buttons omit the broken stethoscope glyph");
 
         object savedHardware = Field("_hardware");
@@ -1220,7 +1761,7 @@ internal static class NativeUiSelfCheck
         SetField("_sessionAccount", @"PC\OtraPersona");
         try
         {
-            UIElement startupCard = (UIElement)Call("BuildStartupCard");
+            UIElement startupCard = (UIElement)Call("BuildStartupEntries");
             string startupText = string.Join(" | ", Descendants(startupCard).OfType<TextBlock>().Select(t => t.Text));
             Check(startupText.Contains(@"PC\OtraPersona"), "startup card warns when Blackwall runs under another account");
         }
@@ -1308,6 +1849,14 @@ internal static class NativeUiSelfCheck
                 PumpUntil(() => blocked.IsCompleted);
                 using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testKey))
                     Check(blocked.IsFaulted && blocked.Exception.InnerException.Message.Contains("otra cuenta") && (k == null || k.GetValue("Blocked") == null), "a per-user tweak is refused when Blackwall runs with another account");
+                    Task blockedUndo = run(good, false);
+                    PumpUntil(() => blockedUndo.IsCompleted);
+                    Check(blockedUndo.IsFaulted && blockedUndo.Exception.InnerException.Message.Contains("otra cuenta"), "cross-account UAC refuses per-user undo");
+                    foreach (string type in new[] { "appx_install", "appx_remove" })
+                    {
+                        var appx = new Dictionary<string, object> { { "restoreOps", new[] { new Dictionary<string, object> { { "type", type } } } } };
+                        Check((bool)userHive.Invoke(null, new object[] { appx }), "cross-account guard includes " + type);
+                    }
                 var banner = Descendants((DependencyObject)Call("BuildWinUtilView")).OfType<TextBlock>().Any(t => t.Text.Contains("PC\\OtraPersona"));
                 Check(banner, "WinUtil explains which account the session belongs to");
                 var discordEntry = ((List<Dictionary<string, object>>)Field("_apps")).First(a => Convert.ToString(a["id"]) == "discord");
@@ -1327,6 +1876,16 @@ internal static class NativeUiSelfCheck
             Check((bool?)holds.Invoke(_window, new object[] { dword("Kept", 3) }) == true && (bool?)holds.Invoke(_window, new object[] { dword("Kept", 4) }) == false, "the re-read compares the exact value");
             using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(testKey)) k.SetValue("Kept", "3", Microsoft.Win32.RegistryValueKind.String);
             Check((bool?)holds.Invoke(_window, new object[] { dword("Kept", 3) }) == false, "the re-read also compares the value type");
+            var defaultOp = dword("", 3);
+            defaultOp["type"] = "reg_value"; defaultOp["kind"] = "DWord";
+            var typed = new Dictionary<string, object> { { "id", "typed-default" }, { "applyOps", new[] { defaultOp } }, { "undoOps", new[] { dword("", 0) } } };
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(testKey))
+            {
+                k.SetValue("", "3", Microsoft.Win32.RegistryValueKind.String);
+                Check(!(bool)Call("IsTweakActive", typed, null) && !(bool)Call("IsTweakTouched", typed, null), "default string does not match DWORD");
+                k.SetValue("", 3, Microsoft.Win32.RegistryValueKind.DWord);
+                Check((bool)Call("IsTweakActive", typed, null) && (bool)Call("IsTweakTouched", typed, null), "reg_value checks exact default registry value and kind");
+            }
             Check(holds.Invoke(_window, new object[] { new Dictionary<string, object> { { "type", "service_stop" }, { "name", "Fixture" } } }) == null, "ops without a registry value are not judged by the re-read");
 
             // The user's own values (not the catalog defaults) come back, per tweak and with Revertir todo.
@@ -1492,6 +2051,26 @@ internal static class NativeUiSelfCheck
         var asNone = reg("HKLM", @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start"); asNone["kind"] = "None";
         Check(!allowed(asText) && !allowed(asNone), "a service start type must stay a DWORD, and no value may come back with an unknown type");
         Check((bool)Call("IsAllowedRestoreOp", reg("HKLM", @"SYSTEM\CurrentControlSet\Services\DiagTrack", "Start")) && Field("_catalogOps") != null, "the catalog's operations are listed once and reused");
+
+        string previousJournal = (string)Field("_changesPath");
+        string legacyJournal = Path.Combine(Path.GetDirectoryName(previousJournal), "legacy-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            SetField("_changesPath", legacyJournal);
+            var unsafeStart = startValue(3); unsafeStart["type"] = "reg_delete";
+            var legacy = new { changes = new[] { new { id = "legacy", restoreOps = new[] { unsafeStart, startValue(3) } } } };
+            File.WriteAllText(legacyJournal, new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(legacy));
+            Call("LoadJournal");
+            var remainingOps = ((List<Dictionary<string, object>>)Field("_changes")).Single()["restoreOps"];
+            Check(Convert.ToString(((IEnumerable)remainingOps).Cast<Dictionary<string, object>>().Single()["type"]) == "reg_value",
+                "loading cambios.json drops a legacy Start deletion without losing valid restore operations");
+        }
+        finally
+        {
+            SetField("_changesPath", previousJournal);
+            Call("LoadJournal");
+            File.Delete(legacyJournal);
+        }
 
         // One system change at a time, across windows too.
         Check((bool)Call("TryBeginSystemChange", "Prueba") && !(bool)Call("TryBeginSystemChange", "Prueba"), "a second system change waits for the one in progress");
@@ -1706,7 +2285,8 @@ internal static class NativeUiSelfCheck
                     : string.Equals(Convert.ToString(get(u, "key")), key, StringComparison.OrdinalIgnoreCase) && string.Equals(Convert.ToString(get(u, "name") ?? ""), name, StringComparison.OrdinalIgnoreCase)));
                 var restore = new Dictionary<string, object> { { "type", "reg_value" }, { "hive", hive }, { "key", key }, { "name", name }, { "kind", "DWord" }, { "value", 3 } };
                 var remove = new Dictionary<string, object> { { "type", "reg_delete" }, { "hive", hive }, { "key", key }, { "name", name } };
-                if (!undone || !(bool)Call("IsAllowedRestoreOp", restore) || !(bool)Call("IsAllowedRestoreOp", remove)) missing.Add(t["id"] + ": " + hive + "\\" + key + " › " + name);
+                bool serviceStart = hive == "HKLM" && key.StartsWith(@"SYSTEM\CurrentControlSet\Services\", StringComparison.OrdinalIgnoreCase) && name.Equals("Start", StringComparison.OrdinalIgnoreCase);
+                if (!undone || !(bool)Call("IsAllowedRestoreOp", restore) || (bool)Call("IsAllowedRestoreOp", remove) == serviceStart) missing.Add(t["id"] + ": " + hive + "\\" + key + " › " + name);
             }
         }
         Check(missing.Count == 0, "every value a tweak writes can be undone and journaled (" + string.Join("; ", missing) + ")");
@@ -1748,6 +2328,15 @@ internal static class NativeUiSelfCheck
             changes.Add(entry("unrelated", value("Other", "DWord", 4)));
             changes.Add(entry("already-there", value("Same", "DWord", 3)));
             changes.Add(entry("refused", value("Broken", "Binary", "no es base64")));
+            SetField("_sessionAccount", @"PC\OtraPersona");
+            try
+            {
+                Task guarded = (Task)Call("RevertAllRecordedChangesAsync");
+                PumpUntil(() => guarded.IsCompleted);
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testKey))
+                    Check(guarded.Status == TaskStatus.RanToCompletion && changes.Count == 4 && (int)k.GetValue("Other") == 9, "cross-account Revert All keeps the journal and leaves HKCU untouched");
+            }
+            finally { SetField("_sessionAccount", null); }
             Task all = (Task)Call("RevertAllRecordedChangesAsync");
             PumpUntil(() => all.IsCompleted);
             var left = changes.Select(c => Convert.ToString(c["id"])).OrderBy(x => x).ToList();
@@ -1790,7 +2379,11 @@ internal static class NativeUiSelfCheck
         Func<string, Button> link = tab => Descendants((DependencyObject)page(tab).Content).OfType<Button>().FirstOrDefault(b => Convert.ToString(b.Content).StartsWith("↩ Restablecer todo"));
         Func<string, string, string> cardState = (tab, id) => {
             var card = Descendants((DependencyObject)page(tab).Content).First(e => (e.Tag as string) == id);
-            return string.Join("|", Descendants(card).OfType<TextBlock>().Select(t => t.Text).Where(t => t.EndsWith("como activo")));
+            var texts = Descendants(card).OfType<TextBlock>().ToList();
+            string legacy = string.Join("|", texts.Select(t => t.Text).Where(t => t.EndsWith("como activo")));
+            if (legacy.Length > 0) return legacy;
+            bool compactActive = texts.Any(t => t.Text == "Activo" && t.Visibility == Visibility.Visible && (!(t.Parent is UIElement) || ((UIElement)t.Parent).Visibility == Visibility.Visible));
+            return compactActive ? "Detectado como activo" : "No detectado como activo";
         };
         try
         {
@@ -2108,6 +2701,7 @@ internal static class NativeUiSelfCheck
         // Installed-app detection uses the names Windows really lists, anchored so a similar name is not taken for it.
         var catalogApps = (List<Dictionary<string, object>>)Field("_apps");
         Func<string, string, bool> detects = (appId, displayName) => (bool)_type.GetMethod("AppNameMatches", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { catalogApps.First(a => Convert.ToString(a["id"]) == appId), displayName });
+        Check(detects("claude_desktop", "Claude Desktop") && detects("claude_desktop", "Claude") && !detects("claude_desktop", "Claude Code CLI"), "Claude Desktop never matches Claude Code CLI");
         Check(detects("rustup", "Rustup: the Rust toolchain installer") && !detects("rustup", "RustDesk") && !detects("rustup", "Rust"), "rustup is found by its own name, never by RustDesk or the Rust game");
         Check(detects("steam", "Steam") && !detects("steam", "Steam Mover") && detects("discord", "Discord") && !detects("discord", "Discord PTB Helper"), "Steam and Discord need their exact names");
         Check(detects("everything", "Everything 1.4.1.1026 (x64)") && !detects("everything", "Everything Toolbar"), "Everything needs its version after the name");
@@ -2179,10 +2773,12 @@ internal static class NativeUiSelfCheck
 
         object savedExecute = Field("_executeTweakAction"), savedEnsure = Field("_ensureRestorePoint"), savedCheck = Field("_checkRestorePoint"), savedHardware = Field("_hardware");
         object savedNotify = Field("_notifyPreference"), savedExplorer = Field("_restartExplorer"), savedConfirmRestart = Field("_confirmRestart"), savedShutdown = Field("_runShutdown");
+        object savedConfirmBatchRevert = Field("_confirmBatchRevert"), savedConfirmApply = Field("_confirmApply");
         var notified = new List<string>(); var shutdowns = new List<string>(); int explorerRestarts = 0;
         SetField("_notifyPreference", new Action<string>(id => notified.Add(id)));
         SetField("_restartExplorer", new Func<Task>(() => { explorerRestarts++; return Task.FromResult(0); }));
         SetField("_confirmRestart", new Func<bool>(() => true));
+        SetField("_confirmBatchRevert", new Func<List<Dictionary<string, object>>, int, bool>((list, noJournal) => true));
         SetField("_runShutdown", new Func<string, bool>(args => { shutdowns.Add(args); return true; }));
         Func<Dictionary<string, bool>> states = () => (Dictionary<string, bool>)Field("_tweakStates");
         var savedStates = new Dictionary<string, bool>(states());
@@ -2199,6 +2795,13 @@ internal static class NativeUiSelfCheck
             states()["pref_dark_mode"] = false;
             var pending = (Dictionary<string, bool>)Field("_pendingPreferences");
             pending.Clear();
+            SetField("_sessionAccount", @"PC\OtraPersona");
+            try
+            {
+                var locked = (FrameworkElement)Call("BuildPreferencesCard", new List<Dictionary<string, object>> { dark });
+                Check(!Descendants(locked).OfType<Button>().First(b => System.Windows.Automation.AutomationProperties.GetName(b).StartsWith("Tema oscuro")).IsEnabled, "cross-account HKCU preferences are disabled");
+            }
+            finally { SetField("_sessionAccount", null); }
             var card = (FrameworkElement)Call("BuildPreferencesCard", new List<Dictionary<string, object>> { dark });
             var toggle = Descendants(card).OfType<Button>().First(b => Convert.ToString(System.Windows.Automation.AutomationProperties.GetName(b)).StartsWith("Tema oscuro"));
             toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -2265,12 +2868,12 @@ internal static class NativeUiSelfCheck
             Call("SwitchTab", "ceito");
             Func<string> pageText = () => string.Join(" | ", Descendants((DependencyObject)((ScrollViewer)Field("_mainScroll")).Content).OfType<TextBlock>().Select(t => t.Text));
             Func<string, Button> button = label => Descendants((DependencyObject)((ScrollViewer)Field("_mainScroll")).Content).OfType<Button>().FirstOrDefault(b => Convert.ToString(b.Content) == label);
-            Check(pageText().Contains("Ceito es experimental") && !button("Atrás").IsEnabled, "entering Ceito starts with the experimental warning");
+            Check(pageText().Contains("Ceito es experimental") && pageText().Contains("Paso 1 de 3") && !button("Atrás").IsEnabled, "entering Ceito shows step 1 and the experimental warning");
             Snapshot(directory, "native-ceito-wizard-1.png", 1180, 760);
             button("Siguiente").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             PumpUntil(() => Field("_ceitoRestoreStatus") != null, 10);
             Call("RenderCurrentTab");
-            Check(pageText().Contains("No hay un punto de restauración verificado") && !button("Siguiente").IsEnabled && button("Crear punto de restauración ahora") != null, "without a verified restore point Ceito cannot be entered");
+            Check(pageText().Contains("Paso 2 de 3") && pageText().Contains("No hay un punto de restauración verificado") && !button("Siguiente").IsEnabled && button("Crear punto de restauración ahora") != null, "step 2 requires a verified restore point");
             SetField("_checkRestorePoint", new Func<Task<string>>(() => Task.FromResult("ok")));
             SetField("_ceitoRestoreStatus", null);
             Call("RenderCurrentTab");
@@ -2283,7 +2886,7 @@ internal static class NativeUiSelfCheck
             Check(button("Siguiente").IsEnabled, "confirming enables the next step");
             Snapshot(directory, "native-ceito-wizard-2.png", 1180, 760);
             button("Siguiente").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Check(pageText().Contains("Continúas bajo tu propio riesgo") && button("Entrar a Ceito") != null, "the last step states the risk and the safety advice");
+            Check(pageText().Contains("Paso 3 de 3") && pageText().Contains("Continúas bajo tu propio riesgo") && button("Entrar a Ceito") != null, "step 3 states the risk and the safety advice");
             button("Entrar a Ceito").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Check((bool)Field("_ceitoUnlocked") && pageText().Contains("Ceito · en pausa"), "after the wizard the Ceito section opens, revert-only");
             Snapshot(directory, "native-ceito.png", 1180, 760);
@@ -2318,6 +2921,201 @@ internal static class NativeUiSelfCheck
             var active = (Border)Call("BuildTweakCard", activity);
             Check(Descendants(active).OfType<TextBlock>().Any(t => t.Text == "✓ Activo") && active.BorderThickness.Left == 2 && Descendants(half).OfType<TextBlock>().Any(t => t.Text == "◐ En parte"),
                 "active and partially applied tweaks are outlined and labelled, not just a coloured dot");
+
+            // Latest WinUtil 3-column Chris Titus layout, compact hover tooltips (1.2s), checkboxes, quick actions, and Explorer restart.
+            SetField("_hardware", HardwareFixture(false));
+            SetField("_tweakSearchText", "");
+            var threeColView = (FrameworkElement)Call("BuildWinUtilView");
+            var threeColGrid = Descendants(threeColView).OfType<Grid>().FirstOrDefault(g => g.ColumnDefinitions.Count == 5);
+            Check(threeColGrid != null, "WinUtil uses a compact 3-column Chris Titus workspace");
+            var leftPane = threeColGrid.Children.Cast<FrameworkElement>().First(c => Grid.GetColumn(c) == 0);
+            var midPane = threeColGrid.Children.Cast<FrameworkElement>().First(c => Grid.GetColumn(c) == 2);
+            var rightPane = threeColGrid.Children.Cast<FrameworkElement>().First(c => Grid.GetColumn(c) == 4);
+            var leftTexts = Descendants(leftPane).OfType<TextBlock>().Select(t => t.Text).ToList();
+            var midTexts = Descendants(midPane).OfType<TextBlock>().Select(t => t.Text).ToList();
+            var rightTexts = Descendants(rightPane).OfType<TextBlock>().Select(t => t.Text).ToList();
+            var topBtns = Descendants(threeColView).OfType<Button>().Select(b => Convert.ToString(b.Content)).ToList();
+            Check(leftTexts.Contains("Esenciales"), "left column holds Esenciales");
+            Check(midTexts.Contains("Avanzados") && midTexts.Contains("Planes de energía"), "middle column holds Avanzados and Planes de energía");
+            Check(rightTexts.Contains("Preferencias") && rightTexts.Contains("Liberar espacio"), "right column holds Preferencias and Liberar espacio");
+            var sectionSearch = (TextBox)Field("_sectionSearch");
+            sectionSearch.Text = "Tema oscuro";
+            var noResults = (Border)((StackPanel)Descendants(threeColView).OfType<TextBlock>().Single(t => t.Text == "Sin resultados").Parent).Parent;
+            Check(noResults.Visibility == Visibility.Collapsed && Descendants(rightPane).OfType<DockPanel>().Where(row => row.Visibility == Visibility.Visible && row.Tag is string).Select(row => (string)row.Tag).SequenceEqual(new[] { "pref_dark_mode" }), "WinUtil search finds Tema oscuro and hides unrelated preferences");
+            sectionSearch.Text = "";
+            var firstRow = Descendants(leftPane).OfType<Border>().FirstOrDefault(b => b.Uid == "motion-card" && b.Tag is string);
+            Check(firstRow != null && firstRow.ToolTip != null && ToolTipService.GetInitialShowDelay(firstRow) >= 1000,
+                "WinUtil compact rows show full description tooltips after 1-2s hover delay");
+            Check(new[] { "Limpiar", "Seleccionar activos", "Apps preinstaladas (AppX)", "Aplicar seleccionados (0)", "Revertir seleccionados (0)" }.All(topBtns.Contains),
+                "WinUtil exposes Limpiar, Seleccionar activos, AppX removal, and batch Apply/Revert buttons");
+
+            bool wasCollapsedFor2Col = (bool)Field("_sidebarCollapsed");
+            if (!wasCollapsedFor2Col) Call("ToggleSidebar");
+            Call("SwitchTab", "winutil");
+            PumpUntil(() => Descendants((DependencyObject)((ScrollViewer)Field("_mainScroll")).Content).Count(e => e.Tag is string) >= 15);
+            Snapshot(directory, "native-winutil-2col.png", 1366, 900);
+            if (!wasCollapsedFor2Col) Call("ToggleSidebar");
+
+            var livePageBefore = ((ScrollViewer)Field("_mainScroll")).Content;
+            var wuCheckboxes = (Dictionary<string, CheckBox>)Field("_winutilCheckboxes");
+            states()["debloat_activity_history"] = false;
+            Check(wuCheckboxes.ContainsKey("debloat_activity_history"), "WinUtil cards expose selection checkboxes");
+            var actChk = wuCheckboxes["debloat_activity_history"];
+            actChk.IsChecked = true;
+            actChk.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            var applyBatchBtn = (Button)Field("_winutilApplySelectedBtn");
+            Check(Object.ReferenceEquals(livePageBefore, ((ScrollViewer)Field("_mainScroll")).Content)
+                && selection.Contains("debloat_activity_history")
+                && Equals(applyBatchBtn.Content, "Aplicar seleccionados (1)") && applyBatchBtn.IsEnabled,
+                "checking a WinUtil tweak updates selection and batch apply count in place without rebuilding the page");
+
+            Call("ToggleAppXRemovalSelection");
+            Check(selection.Contains("winutil_remove_microsoft_apps") && Object.ReferenceEquals(livePageBefore, ((ScrollViewer)Field("_mainScroll")).Content),
+                "AppX button toggles Microsoft preinstalled apps removal in place without rebuilding");
+            states()["debloat_activity_history"] = true;
+            Call("SelectActiveWinUtilTweaks");
+            Check(selection.Contains("debloat_activity_history") && !selection.Contains("winutil_remove_microsoft_apps"),
+                "Seleccionar activos marks currently active WinUtil tweaks");
+            Call("ClearWinUtilSelection");
+            Check(selection.Count == 0 && Field("_profileSelectionName") == null && Object.ReferenceEquals(livePageBefore, ((ScrollViewer)Field("_mainScroll")).Content),
+                "Limpiar clears all WinUtil marks in place without rebuilding");
+
+            // Batch apply and revert call _executeTweakAction and trigger Explorer restart for ExplorerShellTweaks.
+            explorerRestarts = 0;
+            ran.Clear();
+            SetField("_confirmApply", new Func<string, List<Dictionary<string, object>>, Task<List<Dictionary<string, object>>>>((lbl, list) => Task.FromResult(list)));
+            string testWuId = "winutil_selfcheck_temp";
+            string testWuKey = @"Software\BlackwallSelfCheck\" + Guid.NewGuid().ToString("N");
+            var testWuTweak = new Dictionary<string, object>
+            {
+                { "id", testWuId },
+                { "title", "Prueba WinUtil lote" },
+                { "shortTitle", "Prueba WinUtil lote" },
+                { "summary", "Prueba" },
+                { "section", "winutil" },
+                { "group", "esenciales" },
+                { "riskLevel", "low" },
+                { "applyOps", new object[] { new Dictionary<string, object> { { "type", "reg_dword" }, { "hive", "HKCU" }, { "key", testWuKey }, { "name", "V" }, { "value", 1 } } } },
+                { "undoOps", new object[] { new Dictionary<string, object> { { "type", "reg_delete" }, { "hive", "HKCU" }, { "key", testWuKey }, { "name", "V" } } } }
+            };
+            object savedConfirmLeftovers = Field("_confirmLeftoverRevert");
+            var batchTweaks = new List<Dictionary<string, object>> { testWuTweak };
+            SetField("_tweaks", batchTweaks);
+            try
+            {
+                // Exercise the actual click handlers, including RunUiActionAsync's finally, on a private HKCU value.
+                using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(testWuKey)) key.SetValue("V", 7);
+                SetField("_executeTweakAction", savedExecute);
+                states()[testWuId] = false;
+                selection.Clear();
+                Call("RenderCurrentTab");
+                var applyButton = (Button)Field("_winutilApplySelectedBtn");
+                var revertButton = (Button)Field("_winutilRevertSelectedBtn");
+                Action<Button> clickBatch = b => {
+                    b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    PumpUntil(() => !((HashSet<string>)Field("_uiActions")).Contains("tweaks-batch"), 20);
+                };
+                Func<bool> buttonsClear = () => !applyButton.IsEnabled && Equals(applyButton.Content, "Aplicar seleccionados (0)")
+                    && !revertButton.IsEnabled && Equals(revertButton.Content, "Revertir seleccionados (0)");
+                selection.Add(testWuId);
+                Call("SyncWinUtilSelectionVisuals");
+                Check(applyButton.IsEnabled && Equals(applyButton.Content, "Aplicar seleccionados (1)"), "one pending tweak enables Apply");
+                clickBatch(applyButton);
+                Check(states()[testWuId] && selection.Count == 0 && buttonsClear(), "both WinUtil buttons stay disabled at (0) after applying a batch");
+
+                selection.Add(testWuId);
+                Call("SyncWinUtilSelectionVisuals");
+                Check(revertButton.IsEnabled && Equals(revertButton.Content, "Revertir seleccionados (1)"), "one active tweak enables Revert");
+                // Simulate an intervening state read while the confirmation dialog is open.
+                SetField("_confirmBatchRevert", new Func<List<Dictionary<string, object>>, int, bool>((list, count) => { states()[testWuId] = false; return true; }));
+                clickBatch(revertButton);
+                Check(states()[testWuId] && selection.Contains(testWuId), "selected batch skips a tweak marked inactive during confirmation and re-reads the untouched value");
+                SetField("_confirmBatchRevert", new Func<List<Dictionary<string, object>>, int, bool>((list, count) => true));
+                clickBatch(revertButton);
+                Check(!states()[testWuId] && selection.Count == 0 && buttonsClear(), "both WinUtil buttons stay disabled at (0) after reverting a batch");
+
+                // A later refresh can discover an incompatible tweak without rebuilding the page.
+                selection.Add(testWuId);
+                Call("SyncWinUtilSelectionVisuals");
+                clickBatch(applyButton);
+                testWuTweak["deviceScope"] = new object[] { "laptop" };
+                Task refreshBatch = (Task)Call("RefreshTweaksStateNativeAsync");
+                PumpUntil(() => refreshBatch.IsCompleted, 20);
+                Button leftoverButton = button("Revertir 1 ajuste");
+                Check(leftoverButton != null && pageText().Contains("no corresponde a este equipo"), "WinUtil refresh shows a newly incompatible active tweak");
+                SetField("_confirmLeftoverRevert", new Func<List<Dictionary<string, object>>, bool>(list => { states()[testWuId] = false; return true; }));
+                clickBatch(leftoverButton);
+                leftoverButton = button("Revertir 1 ajuste");
+                Check(states()[testWuId] && leftoverButton != null, "incompatible batch skips a tweak marked inactive during confirmation and re-reads the untouched value");
+                int confirmations = 0;
+                SetField("_confirmLeftoverRevert", new Func<List<Dictionary<string, object>>, bool>(list => { confirmations++; return true; }));
+                // Hold Revisar estados after it sampled the active registry value, until the real undo has restored it.
+                var powerProbe = new Dictionary<string, object> {
+                    { "id", "selfcheck_power_probe" },
+                    { "applyOps", new object[] { new Dictionary<string, object> { { "type", "powercfg" }, { "args", "/setactive test-scheme" } } } }
+                };
+                batchTweaks.Add(powerProbe);
+                object originalReader = Field("_powercfgReader");
+                int passes = 0;
+                using (var releaseRead = new ManualResetEventSlim())
+                {
+                    SetField("_powercfgReader", new Func<string, string>(args => {
+                        if (Interlocked.Increment(ref passes) == 1) releaseRead.Wait(TimeSpan.FromSeconds(30));
+                        return "";
+                    }));
+                    Task earlierRead = (Task)Call("RefreshTweaksStateNativeAsync");
+                    try
+                    {
+                        PumpUntil(() => Volatile.Read(ref passes) == 1, 20);
+                        leftoverButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        PumpUntil(() => !states()[testWuId], 20);
+                        using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testWuKey))
+                            Check(!earlierRead.IsCompleted && key != null && Equals(key.GetValue("V"), 7),
+                                "the journal restores the original value while the pre-write refresh is still blocked");
+                    }
+                    finally
+                    {
+                        releaseRead.Set();
+                        PumpUntil(() => earlierRead.IsCompleted && !((HashSet<string>)Field("_uiActions")).Contains("tweaks-batch"), 20);
+                        SetField("_powercfgReader", originalReader);
+                        batchTweaks.Remove(powerProbe);
+                    }
+                }
+                Check(passes == 2, "the post-undo refresh runs a new powercfg pass after the pre-write read finishes");
+                Check(!states()[testWuId] && button("Revertir 1 ajuste") == null && !pageText().Contains("no corresponde a este equipo"),
+                    "reverting the last incompatible tweak removes its warning and button");
+                clickBatch(leftoverButton);
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testWuKey))
+                    Check(confirmations == 1 && key != null && Equals(key.GetValue("V"), 7), "a stale second click never overwrites the restored value with the catalog default");
+
+                SetField("_tweaks", tweaks);
+                SetField("_executeTweakAction", new Func<Dictionary<string, object>, bool, Task>((t, apply) => { ran.Add(Convert.ToString(t["id"]) + (apply ? "+" : "-")); return Task.FromResult(0); }));
+
+                var endTask = tweaks.First(t => Convert.ToString(t["id"]) == "winutil_end_task");
+                states()["winutil_end_task"] = false;
+                Task shellApply = (Task)Call("ApplyTweakBatchAsync", new List<Dictionary<string, object>> { endTask }, "Prueba Shell");
+                PumpUntil(() => shellApply.IsCompleted, 20);
+                Check(shellApply.Status == TaskStatus.RanToCompletion && ran.Contains("winutil_end_task+") && explorerRestarts == 1,
+                    "applying an Explorer shell tweak triggers automatic Explorer restart");
+
+                states()["winutil_end_task"] = true;
+                selection.Clear();
+                selection.Add("winutil_end_task");
+                Task revertBatch = (Task)Call("RevertSelectedTweaksAsync");
+                PumpUntil(() => revertBatch.IsCompleted, 20);
+                Check(revertBatch.Status == TaskStatus.RanToCompletion && ran.Contains("winutil_end_task-") && explorerRestarts == 2,
+                    "RevertSelectedTweaksAsync reverts active selected tweaks and restarts Explorer when needed");
+            }
+            finally
+            {
+                SetField("_tweaks", tweaks);
+                SetField("_confirmLeftoverRevert", savedConfirmLeftovers);
+                ((List<Dictionary<string, object>>)Field("_changes")).RemoveAll(c => Convert.ToString(c["id"]).Split('#')[0] == testWuId);
+                Call("SaveJournal");
+                states().Remove(testWuId);
+                selection.Clear();
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(testWuKey, false);
+            }
         }
         finally
         {
@@ -2327,6 +3125,8 @@ internal static class NativeUiSelfCheck
             SetField("_notifyPreference", savedNotify);
             SetField("_restartExplorer", savedExplorer);
             SetField("_confirmRestart", savedConfirmRestart);
+            SetField("_confirmBatchRevert", savedConfirmBatchRevert);
+            SetField("_confirmApply", savedConfirmApply);
             SetField("_runShutdown", savedShutdown);
             SetField("_restartScheduled", false);
             SetField("_hardware", savedHardware);
@@ -2342,14 +3142,18 @@ internal static class NativeUiSelfCheck
     {
         object savedHardware = Field("_hardware");
         object originalExecute = Field("_executeTweakAction"), originalConfirm = Field("_confirmFullReset"), originalReport = Field("_reportFullReset");
+        object originalExplorer = Field("_restartExplorer"), originalPower = Field("_powercfg");
+        int restarts = 0;
         var reverted = new List<string>();
         int journaledSeen = -1;
         try
         {
             SetField("_hardware", HardwareFixture(true));
+            SetField("_restartExplorer", new Func<Task>(() => { restarts++; return Task.FromResult(0); }));
+            SetField("_powercfg", new Func<string, string>(command => ""));
             var changes = (List<Dictionary<string, object>>)Field("_changes");
             changes.Clear();
-            changes.Add(new Dictionary<string, object> { { "id", "reset-test" }, { "title", "Prueba" }, { "at", "hoy" }, { "restoreOps", new List<Dictionary<string, object>> {
+            changes.Add(new Dictionary<string, object> { { "id", "winutil_notifications" }, { "title", "Prueba" }, { "at", "hoy" }, { "restoreOps", new List<Dictionary<string, object>> {
                 new Dictionary<string, object> { { "type", "powercfg" }, { "args", "/setactive scheme_current" } } } } });
             changes.Add(new Dictionary<string, object> { { "id", "foreign" }, { "title", "Ajena" }, { "at", "hoy" }, { "restoreOps", new List<Dictionary<string, object>> {
                 new Dictionary<string, object> { { "type", "reg_value" }, { "hive", "HKLM" }, { "key", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run" }, { "name", "Malware" }, { "kind", "String" }, { "value", "x" } } } } });
@@ -2363,10 +3167,13 @@ internal static class NativeUiSelfCheck
             Check(reset.Status == TaskStatus.RanToCompletion && journaledSeen == 1 && ((List<Dictionary<string, object>>)Field("_changes")).Count == 0,
                 "Restablecer todo replays the valid journal first and never the foreign entry (" + journaledSeen + " of 2)");
             Check(reverted.OrderBy(x => x).SequenceEqual(detected), "Restablecer todo then reverts every tweak still detected (" + reverted.Count + ")");
+            Check(restarts == 1, "a full reset restarts Explorer once after restoring notification settings");
         }
         finally
         {
             SetField("_executeTweakAction", originalExecute);
+            SetField("_restartExplorer", originalExplorer);
+            SetField("_powercfg", originalPower);
             SetField("_confirmFullReset", originalConfirm);
             SetField("_reportFullReset", originalReport);
             SetField("_hardware", savedHardware);
@@ -2411,21 +3218,400 @@ internal static class NativeUiSelfCheck
         MethodInfo routing = program.GetMethod("RequiresElevation", BindingFlags.Static | BindingFlags.NonPublic);
         Func<string[], bool> requires = args => (bool)routing.Invoke(null, new object[] { args });
         Check(requires(new string[0]), "normal opening requests UAC before building the UI");
-        Check(!requires(new[] { "--ota-update", "1.4.2", new string('a', 64) }), "verified update handoff has an unelevated startup route");
-        Check(requires(new[] { "--ota-update", "invalid", new string('a', 64) }), "malformed update arguments do not enter the helper route");
+        Check(requires(new[] { "--ota-update", "1.4.2", new string('a', 64) }), "retired --ota-update flag no longer bypasses elevation");
+        Check(requires(new[] { "--ota-update", "invalid", new string('a', 64) }), "malformed update arguments follow normal elevation");
         Check(!requires(new[] { "--ota-health", "fixture", new string('a', 32) }), "update health confirmation runs before normal elevation");
         Check(requires(new[] { "--ota-rollback", "fixture" }), "rollback reopening follows the normal permission flow");
+        MethodInfo tls = program.GetMethod("ConfigureTls", BindingFlags.Static | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        Check(tls != null, "TLS configuration helper exists");
+        tls.Invoke(null, null);
+        Check((System.Net.ServicePointManager.SecurityProtocol & System.Net.SecurityProtocolType.Tls12) == System.Net.SecurityProtocolType.Tls12, "ConfigureTls enables TLS 1.2 (and TLS 1.3 when supported)");
+
+        MethodInfo tlsWithSetter = program.GetMethod("ConfigureTls", BindingFlags.Static | BindingFlags.NonPublic, null, new[] { typeof(Action<System.Net.SecurityProtocolType>) }, null);
+        Check(tlsWithSetter != null, "TLS configuration accepts a testable protocol setter");
+        var tlsAttempts = new List<System.Net.SecurityProtocolType>();
+        var configured13 = (System.Net.SecurityProtocolType)tlsWithSetter.Invoke(null, new object[] { new Action<System.Net.SecurityProtocolType>(p => tlsAttempts.Add(p)) });
+        Check(tlsAttempts.Count == 1 && configured13 == (System.Net.SecurityProtocolType.Tls12 | (System.Net.SecurityProtocolType)12288), "ConfigureTls enables TLS 1.3 + TLS 1.2 when supported");
+
+        tlsAttempts.Clear();
+        var fallbackNotSupported = (System.Net.SecurityProtocolType)tlsWithSetter.Invoke(null, new object[] { new Action<System.Net.SecurityProtocolType>(p => { tlsAttempts.Add(p); if (((int)p & 12288) != 0) throw new NotSupportedException("no tls13"); }) });
+        Check(tlsAttempts.Count == 2 && fallbackNotSupported == System.Net.SecurityProtocolType.Tls12, "ConfigureTls falls back cleanly to TLS 1.2 on NotSupportedException");
+
+        tlsAttempts.Clear();
+        var fallbackArg = (System.Net.SecurityProtocolType)tlsWithSetter.Invoke(null, new object[] { new Action<System.Net.SecurityProtocolType>(p => { tlsAttempts.Add(p); if (((int)p & 12288) != 0) throw new ArgumentException("no tls13"); }) });
+        Check(tlsAttempts.Count == 2 && fallbackArg == System.Net.SecurityProtocolType.Tls12, "ConfigureTls falls back cleanly to TLS 1.2 on ArgumentException");
+    }
+
+    private static void CheckSoftwareInstallerHelpers(string directory)
+    {
+        // 1. MSI 1618 retry with bounded attempts and cancellation
+        MethodInfo msiRetry = _type.GetMethod("RunMsiWithRetry", BindingFlags.Static | BindingFlags.NonPublic);
+        int calls = 0;
+        var retries = new List<string>();
+        int code = (int)msiRetry.Invoke(null, new object[] { new Func<int, int>(a => { calls++; return a < 2 ? 1618 : 0; }), CancellationToken.None, 3, 5, new Action<int, int>((r, m) => retries.Add(r + "/" + m)) });
+        Check(code == 0 && calls == 3 && retries.SequenceEqual(new[] { "1/3", "2/3" }), "MSI 1618 retries with bounded attempts until success");
+
+        calls = 0;
+        code = (int)msiRetry.Invoke(null, new object[] { new Func<int, int>(a => { calls++; return 1618; }), CancellationToken.None, 2, 5, null });
+        Check(code == 1618 && calls == 3, "MSI 1618 stops after reaching max retries");
+
+        bool cancelled = false;
+        using (var cts = new CancellationTokenSource())
+        {
+            try
+            {
+                msiRetry.Invoke(null, new object[] { new Func<int, int>(a => { cts.Cancel(); return 1618; }), cts.Token, 3, 5000, null });
+            }
+            catch (TargetInvocationException ex) { cancelled = ex.InnerException is OperationCanceledException; }
+        }
+        Check(cancelled, "MSI 1618 retry respects CancellationToken immediately");
+
+        // 2. MSI diagnostic log arguments (including paths with spaces)
+        MethodInfo buildMsiArgs = _type.GetMethod("BuildMsiArguments", BindingFlags.Static | BindingFlags.NonPublic);
+        string msiArgs = (string)buildMsiArgs.Invoke(null, new object[] { @"C:\Temp\app.msi", "/qn /norestart", @"C:\Temp\msi-app.log" });
+        Check(msiArgs.Contains("/i \"C:\\Temp\\app.msi\"") && msiArgs.Contains("/qn /norestart") && msiArgs.Contains("/l*v \"C:\\Temp\\msi-app.log\""), "MSI arguments include verbose diagnostic log path");
+        string spacedMsiArgs = (string)buildMsiArgs.Invoke(null, new object[] { @"C:\Program Files\My App\setup v1.msi", "/qn /norestart", @"C:\Test Fixtures\Test User\AppData\Local\Blackwall\Logs\msi app.log" });
+        Check(spacedMsiArgs.Contains("/i \"C:\\Program Files\\My App\\setup v1.msi\"") && spacedMsiArgs.Contains("/l*v \"C:\\Test Fixtures\\Test User\\AppData\\Local\\Blackwall\\Logs\\msi app.log\""), "MSI arguments quote MSI and log paths containing spaces");
+
+        // 3. Auto-uncheck only newly installed apps (keep already-installed apps selected for update) and refresh checkbox visually
+        MethodInfo removeInstalled = _type.GetMethod("RemoveInstalledFromSelection", BindingFlags.Static | BindingFlags.NonPublic, null,
+            new[] { typeof(HashSet<string>), typeof(Dictionary<string, Dictionary<string, object>>), typeof(Dictionary<string, Dictionary<string, object>>) }, null);
+        var selected = new HashSet<string> { "brave", "firefox", "vlc" };
+        var previousInstalledMap = new Dictionary<string, Dictionary<string, object>>
+        {
+            { "brave", new Dictionary<string, object> { { "installed", true }, { "version", "1.0" } } },
+            { "firefox", new Dictionary<string, object> { { "installed", false }, { "version", "" } } },
+            { "vlc", new Dictionary<string, object> { { "installed", false }, { "version", "" } } }
+        };
+        var installedMap = new Dictionary<string, Dictionary<string, object>>
+        {
+            { "brave", new Dictionary<string, object> { { "installed", true }, { "version", "1.0" } } },
+            { "firefox", new Dictionary<string, object> { { "installed", false }, { "version", "" } } },
+            { "vlc", new Dictionary<string, object> { { "installed", true }, { "version", "3.0" } } }
+        };
+        int removed = (int)removeInstalled.Invoke(null, new object[] { selected, installedMap, previousInstalledMap });
+        Check(removed == 1 && selected.Count == 2 && selected.Contains("brave") && selected.Contains("firefox") && !selected.Contains("vlc"), "only newly installed apps are auto-unchecked; already-installed apps selected for update remain checked");
+
+        // 4. Per-user uninstall root resolution when elevated under another account
+        MethodInfo getUserRoots = _type.GetMethod("GetUserUninstallRoots", BindingFlags.Static | BindingFlags.NonPublic);
+        var sameUserRoots = (List<KeyValuePair<Microsoft.Win32.RegistryKey, string>>)getUserRoots.Invoke(null, new object[] { null, null });
+        Check(sameUserRoots.Any(r => r.Key == Microsoft.Win32.Registry.CurrentUser && r.Value.EndsWith(@"\Uninstall")), "same-account session reads HKCU uninstall keys");
+        var otherUserRoots = (List<KeyValuePair<Microsoft.Win32.RegistryKey, string>>)getUserRoots.Invoke(null, new object[] { @"PC\OtraPersona", new Func<string, string>(acct => "S-1-5-21-9999") });
+        Check(otherUserRoots.All(r => r.Key == Microsoft.Win32.Registry.Users && r.Value.StartsWith(@"S-1-5-21-9999\Software\")) && otherUserRoots.Count == 2, "cross-account elevation reads the interactive user's HKU uninstall keys instead of admin HKCU");
+
+        var commandDirs = (List<string>)_type.GetMethod("InteractiveCommandDirs", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] {
+            @"%SystemRoot%\System32;%UserProfile%\bin", @"%LOCALAPPDATA%\tools;%appdata%\npm;%Path%;%Unknown%\test", @"%SystemDrive%\Profiles\Interactive",
+            new Dictionary<string, string> { { "SystemDrive", "C:" }, { "SystemRoot", @"C:\Windows" }, { "USERPROFILE", @"C:\Profiles\Admin" } } });
+        Check(commandDirs.SequenceEqual(new[] { @"C:\Windows\System32", @"C:\Profiles\Interactive\bin", @"C:\Profiles\Interactive\AppData\Local\tools", @"C:\Profiles\Interactive\AppData\Roaming\npm" }),
+            "machine and interactive PATH expand user variables only against the interactive profile");
+
+        // 5. Explicit failure summary parser for winget upgrade --all (grouped/deduplicated by package ID, global errors separate, no broad false positives)
+        MethodInfo parseFailures = _type.GetMethod("ParseWingetUpgradeFailures", BindingFlags.Static | BindingFlags.NonPublic);
+        string sampleWinget = "(1/3) Found Brave Browser [Brave.Brave] Version 1.75.0\r\nRelease note: fixed a failed to open dialog\r\nSuccessfully installed\r\n" +
+            "(2/3) Found Mozilla Firefox [Mozilla.Firefox] Version 135.0\r\nInstaller failed with exit code: 1603\r\nInstaller failed with exit code: 1603\r\n0x8A150011: installer error\r\n" +
+            "(3/3) Se encontró VLC Media Player [VideoLAN.VLC] Versión 3.0.24\r\nEl hash del instalador no coincide\r\n" +
+            "No applicable upgrade found\r\n" +
+            "Failed when searching source: winget\r\n";
+        Func<string, int> failuresFor = line => ((List<string>)parseFailures.Invoke(null, new object[] { "Found App [Test.App] Version 1\r\n" + line })).Count;
+        Check(new[] { "0x8A150109", "0x8A15010B", "Installer failed with exit code: 3010", "Installer failed with exit code: 1641", "El hash del instalador se verificó correctamente" }.All(line => failuresFor(line) == 0)
+            && new[] { "0x8A150103", "0x8A15010A", "El hash del instalador no coincide" }.All(line => failuresFor(line) == 1),
+            "WinGet parser distinguishes reboot success and verified es-ES hashes from failures");
+        var parsed = (List<string>)parseFailures.Invoke(null, new object[] { sampleWinget });
+        Check(parsed.Count == 3 && parsed[0].Contains("Mozilla Firefox [Mozilla.Firefox]") && parsed[0].Contains("1603") && parsed[0].IndexOf("1603") == parsed[0].LastIndexOf("1603")
+            && parsed[1].Contains("VLC Media Player [VideoLAN.VLC]")
+            && parsed[2].StartsWith("Error global de WinGet:") && !parsed[2].Contains("VLC"),
+            "winget upgrade --all parser groups/deduplicates by package ID, avoids broad false positives, and separates global errors");
+
+        // 6. «Solo WinGet» badge on WinGet-only catalog apps, Cancel button, and visual checkbox sync in Apps view
+        var catalogApps = (List<Dictionary<string, object>>)Field("_apps");
+        var sevenZip = catalogApps.First(a => Convert.ToString(a["id"]) == "7zip");
+        var rustup = catalogApps.First(a => Convert.ToString(a["id"]) == "rustup");
+        var brave = catalogApps.First(a => Convert.ToString(a["id"]) == "brave");
+        var card7z = (DependencyObject)Call("BuildAppCard", sevenZip);
+        var cardRust = (DependencyObject)Call("BuildAppCard", rustup);
+        var cardBrave = (DependencyObject)Call("BuildAppCard", brave);
+        Check(Descendants(card7z).OfType<TextBlock>().Any(t => t.Text == "Solo WinGet"), "7-Zip card displays the «Solo WinGet» badge");
+        Check(Descendants(cardRust).OfType<TextBlock>().Any(t => t.Text == "Solo WinGet"), "rustup card displays the «Solo WinGet» badge");
+        Check(!Descendants(cardBrave).OfType<TextBlock>().Any(t => t.Text == "Solo WinGet"), "apps with direct HTTPS download do not show «Solo WinGet»");
+        var liveSelected = (HashSet<string>)Field("_selectedApps");
+        liveSelected.Add("brave");
+        object originalAccount = Field("_sessionAccount");
+        SetField("_sessionAccount", @"PC\OtraPersona");
+        try
+        {
+            Call("BuildAppsView");
+            Call("UpdateSoftwareCancelButton", false);
+            var upgrade = (Button)Field("_upgradeAllButton");
+            var refused = (Task)Call("UpgradeAllAppsAsync");
+            Check(!upgrade.IsEnabled && ToolTipService.GetShowOnDisabled(upgrade) && Convert.ToString(upgrade.ToolTip).Contains("otra cuenta")
+                && refused.Status == TaskStatus.RanToCompletion && Field("_softwareCancel") == null, "cross-account bulk upgrades remain blocked even when invoked directly");
+        }
+        finally { SetField("_sessionAccount", originalAccount); }
+        var appsView = (DependencyObject)Call("BuildAppsView");
+        Check(!Descendants(appsView).OfType<CheckBox>().Any(c => Convert.ToString(c.Content).IndexOf("HTTPS directo", StringComparison.OrdinalIgnoreCase) >= 0),
+            "Apps view removes the manual HTTPS directo toggle and uses automatic WinGet/HTTPS mode");
+        Check(Descendants(appsView).OfType<Button>().Any(b => Convert.ToString(b.Content).StartsWith("Todas · ") && Convert.ToString(b.Content).EndsWith(catalogApps.Count.ToString())),
+            "Apps view renders category filter pills with item counts inside the unified header card");
+        Check(!Descendants(cardBrave).OfType<TextBlock>().Any(t => t.Text == Convert.ToString(brave["wingetId"]) || t.Text == Convert.ToString(brave["description"]))
+            && !string.IsNullOrWhiteSpace(Convert.ToString(((FrameworkElement)cardBrave).ToolTip)),
+            "minimalist app cards omit raw wingetId/description paragraphs and preserve details in ToolTip");
+        var batchBar = (Border)Field("_softwareBatchBar");
+        Check(batchBar != null && batchBar.Visibility == Visibility.Visible, "contextual batch bar is visible when apps are selected");
+        var checkboxes = (Dictionary<string, CheckBox>)Field("_appCheckboxes");
+        Check(checkboxes.ContainsKey("brave") && checkboxes["brave"].IsChecked == true, "Apps view tracks selected app checkboxes");
+        liveSelected.Remove("brave");
+        Call("SyncAppSelectionVisuals", new object[] { new[] { "brave" } });
+        Check(checkboxes["brave"].IsChecked == false && batchBar.Visibility == Visibility.Collapsed,
+            "SyncAppSelectionVisuals unchecks the card checkbox visually and hides the contextual batch bar when empty");
+        var cancelBtn = (Button)Field("_cancelSoftwareButton");
+        Check(cancelBtn != null && cancelBtn.Visibility == Visibility.Collapsed, "Apps view exposes a hidden Cancel button ready for active downloads/batches");
+
+        using (var operation = new CancellationTokenSource())
+        {
+            SetField("_softwareCancel", operation);
+            try
+            {
+                Call("UpdateSoftwareCancelButton", true);
+                Check(!((Button)Field("_upgradeAllButton")).IsEnabled && !((Button)Field("_installSelectedButton")).IsEnabled,
+                    "single-app installation disables both batch buttons");
+            }
+            finally { SetField("_softwareCancel", null); Call("UpdateSoftwareCancelButton", false); }
+        }
+        MethodInfo tool = _type.GetMethods(Private).Single(m => m.Name == "RunSystemToolDirect" && m.GetParameters().Length == 6);
+        bool timeout = false;
+        try { tool.Invoke(_window, new object[] { Assembly.GetExecutingAssembly().Location, "--installer-timeout-fixture", 0, 50, CancellationToken.None, false }); }
+        catch (TargetInvocationException ex) { timeout = ex.InnerException is TimeoutException; }
+        Check(timeout && (bool)Call("InstallerStillRunning"), "a live installer timeout stops fallback and blocks parallel installations");
+        PumpUntil(() => !(bool)Call("InstallerStillRunning"));
+        Check(Field("_timedOutInstaller") == null, "the installer gate releases after its process exits");
+
+        // 7. New 15 apps (SQL Server 2025 Express, SSMS 22, VS 2026/2022 editions + workloads, IA y Agentes)
+        var categories = (List<string>)Field("_appCategories");
+        Check(categories.Contains("IA y Agentes"), "Software categories include «IA y Agentes»");
+        var requiredNewIds = new[]
+        {
+            "sql_server_2025_express", "ssms_22",
+            "vs_2026_community", "vs_2026_professional", "vs_2026_enterprise",
+            "vs_2022_community", "vs_2022_professional", "vs_2022_enterprise",
+            "claude_desktop", "claude_code_cli",
+            "antigravity_app", "antigravity_ide", "antigravity_cli",
+            "codex_chatgpt_app", "codex_cli"
+        };
+        Check(catalogApps.Count >= 33 && requiredNewIds.All(reqId => catalogApps.Any(a => Convert.ToString(a["id"]) == reqId)),
+            "Software catalog contains all 33 apps including SQL 2025 Express, SSMS 22, Visual Studio 2026/2022, and AI tools");
+
+        MethodInfo isWgSuccess = _type.GetMethod("IsWingetSuccessCode", BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo isRebootCode = _type.GetMethod("IsRebootRequiredExitCode", BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo getTimeoutMs = _type.GetMethod("GetInstallTimeoutMs", BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo buildDirectArgs = _type.GetMethod("BuildDirectInstallerArgs", BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo buildWgArgs = _type.GetMethod("BuildWingetInstallArgs", BindingFlags.Static | BindingFlags.NonPublic);
+        Check((bool)isWgSuccess.Invoke(null, new object[] { 0 })
+            && (bool)isWgSuccess.Invoke(null, new object[] { -1978335189 })
+            && (bool)isWgSuccess.Invoke(null, new object[] { 3010 })
+            && (bool)isWgSuccess.Invoke(null, new object[] { 1641 })
+            && (bool)isWgSuccess.Invoke(null, new object[] { unchecked((int)0x8A150109) })
+            && (bool)isWgSuccess.Invoke(null, new object[] { unchecked((int)0x8A15010B) })
+            && !(bool)isWgSuccess.Invoke(null, new object[] { unchecked((int)0x8A150103) })
+            && !(bool)isWgSuccess.Invoke(null, new object[] { unchecked((int)0x8A15010A) })
+            && !(bool)isWgSuccess.Invoke(null, new object[] { 1603 }),
+            "WinGet exit code check accepts 0, up-to-date, and reboot-required 3010/1641/0x8A150109/0x8A15010B codes and rejects file-in-use and reboot-before-install");
+            var route = _type.GetMethod("ShouldUseWinget", BindingFlags.Static | BindingFlags.NonPublic);
+            var success = _type.GetMethod("WingetInstallSucceeded", BindingFlags.Static | BindingFlags.NonPublic);
+            Check(!(bool)route.Invoke(null, new object[] { true, 1 }) && (bool)route.Invoke(null, new object[] { true, 0 }), "existing Visual Studio uses the bootstrapper for new workloads");
+            Check(!(bool)success.Invoke(null, new object[] { -1978335189, 1 }) && (bool)success.Invoke(null, new object[] { 0, 1 }), "WinGet up-to-date is not success for requested workloads");
+        Check((bool)isRebootCode.Invoke(null, new object[] { 3010 }) && !(bool)isRebootCode.Invoke(null, new object[] { 0 }),
+            "IsRebootRequiredExitCode flags 3010 without flagging 0");
+
+        var sqlApp = catalogApps.First(a => Convert.ToString(a["id"]) == "sql_server_2025_express");
+        var ssmsApp = catalogApps.First(a => Convert.ToString(a["id"]) == "ssms_22");
+        var vs2026 = catalogApps.First(a => Convert.ToString(a["id"]) == "vs_2026_community");
+        Check((int)getTimeoutMs.Invoke(null, new object[] { sqlApp, true }) == 1800000
+            && (int)getTimeoutMs.Invoke(null, new object[] { ssmsApp, false }) == 1800000
+            && (int)getTimeoutMs.Invoke(null, new object[] { vs2026, false }) == 1800000
+            && (int)getTimeoutMs.Invoke(null, new object[] { brave, true }) == 300000
+            && (int)getTimeoutMs.Invoke(null, new object[] { brave, false }) == 600000,
+            "SQL Server 2025, SSMS 22, and Visual Studio use 30-minute install timeout while normal apps keep defaults");
+
+        foreach (string vsId in new[] { "vs_2026_community", "vs_2026_professional", "vs_2026_enterprise", "vs_2022_community", "vs_2022_professional", "vs_2022_enterprise" })
+        {
+            var vsEntry = catalogApps.First(a => Convert.ToString(a["id"]) == vsId);
+            var wlList = ((System.Collections.IEnumerable)vsEntry["workloads"]).Cast<Dictionary<string, object>>().ToList();
+            Check(wlList.Count == 8 && (int)getTimeoutMs.Invoke(null, new object[] { vsEntry, false }) == 1800000,
+                vsId + " defines 8 selectable Visual Studio workloads and 30-minute timeout");
+        }
+
+        var findVs = _type.GetMethod("FindVsInstance", BindingFlags.Static | BindingFlags.NonPublic);
+        var buildModify = _type.GetMethod("BuildVsModifyArgs", BindingFlags.Static | BindingFlags.NonPublic);
+        string requested = "Microsoft.VisualStudio.Workload.Data";
+        var vsQueries = new List<string>();
+        var instance = new Dictionary<string, object> { { "productId", "Microsoft.VisualStudio.Product.Community" }, { "installationVersion", "18.2.1" },
+            { "installationPath", @"D:\Visual Studio\Community" }, { "channelId", "VisualStudio.18.Release" }, { "instanceId", "aa01" } };
+        var otherEdition = new Dictionary<string, object>(instance); otherEdition["productId"] = "Microsoft.VisualStudio.Product.Enterprise";
+        var older = new Dictionary<string, object>(instance); older["installationVersion"] = "17.14.0";
+        var serializerVs = new System.Web.Script.Serialization.JavaScriptSerializer();
+        Func<string, string> fakeVsWhere = query => { vsQueries.Add(query); return serializerVs.Serialize(new[] { older, otherEdition, instance }); };
+        var resolved = findVs.Invoke(null, new object[] { vs2026, fakeVsWhere, null, null });
+        string modify = (string)buildModify.Invoke(null, new object[] { vs2026, resolved, new[] { requested, "--evil" } });
+        Check(modify == "modify --installPath \"D:\\Visual Studio\\Community\" --channelId \"VisualStudio.18.Release\" --quiet --wait --norestart --includeRecommended --add " + requested
+            && vsQueries.Single().Contains("-products Microsoft.VisualStudio.Product.Community -version \"[18.0,19.0)\""), "Visual Studio modify targets the resolved edition, version, path and channel");
+        findVs.Invoke(null, new object[] { vs2026, fakeVsWhere, resolved, new[] { requested } });
+        Check(vsQueries.Last().EndsWith("-requires " + requested), "vswhere verifies every selected workload after modify");
+        instance["instanceId"] = "different";
+        bool mismatched = false;
+        try { findVs.Invoke(null, new object[] { vs2026, fakeVsWhere, resolved, new[] { requested } }); }
+        catch (TargetInvocationException ex) { mismatched = ex.InnerException is InvalidOperationException; }
+        Check(mismatched, "workloads present only on another Visual Studio instance are rejected");
+
+        string directNoWl = (string)buildDirectArgs.Invoke(null, new object[] { vs2026, new string[0] });
+        string directWithWl = (string)buildDirectArgs.Invoke(null, new object[] { vs2026, new[] { "Microsoft.VisualStudio.Workload.ManagedDesktop", "evil --injected" } });
+        string wgWithWl = (string)buildWgArgs.Invoke(null, new object[] { vs2026, new[] { "Microsoft.VisualStudio.Workload.NetWeb", "evil --injected" } });
+        MethodInfo buildWgUpgradeArgs = _type.GetMethod("BuildWingetUpgradeArgs", BindingFlags.Static | BindingFlags.NonPublic);
+        string wgUpgradeNoWl = (string)buildWgUpgradeArgs.Invoke(null, new object[] { brave, new string[0] });
+        string wgUpgradeWithWl = (string)buildWgUpgradeArgs.Invoke(null, new object[] { vs2026, new[] { "Microsoft.VisualStudio.Workload.Data" } });
+        Check(directNoWl == "--quiet --wait --norestart"
+            && directWithWl == "--quiet --wait --norestart --includeRecommended --add Microsoft.VisualStudio.Workload.ManagedDesktop"
+            && wgWithWl.Contains("--source winget")
+            && wgWithWl.Contains("--override \"--quiet --wait --norestart --includeRecommended --add Microsoft.VisualStudio.Workload.NetWeb\"")
+            && wgUpgradeNoWl.StartsWith("upgrade --id \"Brave.Brave\"") && wgUpgradeNoWl.Contains("--source winget")
+            && wgUpgradeWithWl.StartsWith("upgrade --id \"Microsoft.VisualStudio.Community\"")
+            && wgUpgradeWithWl.Contains("--override \"--quiet --wait --norestart --includeRecommended --add Microsoft.VisualStudio.Workload.Data\"")
+            && !directWithWl.Contains("evil") && !wgWithWl.Contains("evil"),
+            "WinGet install/upgrade and Visual Studio argument builders pin --source winget and include only allow-listed workloads");
+
+        foreach (var appEntry in catalogApps)
+        {
+            string appId = Convert.ToString(appEntry["id"]);
+            string appName = Convert.ToString(appEntry["name"]);
+            string latestVer = appEntry.ContainsKey("latestVersion") ? Convert.ToString(appEntry["latestVersion"]) : "";
+            Check(!string.IsNullOrWhiteSpace(latestVer) && System.Text.RegularExpressions.Regex.IsMatch(appName, @"\bv\d+", System.Text.RegularExpressions.RegexOptions.IgnoreCase),
+                appId + " declares latestVersion and includes version in display name (" + appName + ")");
+            object iconSrc = Call("GetAppIconSource", appEntry);
+            Check(iconSrc != null, appId + " loads an embedded official icon resource");
+        }
+
+        var vsCard = (DependencyObject)Call("BuildAppCard", vs2026);
+        Check(!Descendants(vsCard).OfType<Expander>().Any()
+            && !Descendants(vsCard).OfType<TextBlock>().Any(t => t.Text.StartsWith("Motores:"))
+            && Descendants(vsCard).OfType<Button>().Any(b => Convert.ToString(b.Content).StartsWith("Motores (básico)")),
+            "Visual Studio card keeps a minimalist footer workload button without verbose summary text or Expander");
+        var vsCheckboxes = Descendants(vsCard).OfType<CheckBox>().ToList();
+        Check(vsCheckboxes.Count == 9 && Convert.ToString(System.Windows.Automation.AutomationProperties.GetName(vsCheckboxes[0])).StartsWith("Seleccionar "),
+            "app selection checkbox remains first before the 8 workload checkboxes");
+        vsCheckboxes[1].IsChecked = true;
+        vsCheckboxes[1].RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+        var selectedWls = (Dictionary<string, HashSet<string>>)Field("_selectedWorkloads");
+        Check(selectedWls.ContainsKey("vs_2026_community") && selectedWls["vs_2026_community"].Contains("Microsoft.VisualStudio.Workload.ManagedDesktop")
+            && !liveSelected.Contains("vs_2026_community")
+            && Descendants(vsCard).OfType<Button>().Any(b => Convert.ToString(b.Content).StartsWith("Motores (1)")),
+            "toggling a workload checkbox updates _selectedWorkloads and compact count without selecting the app");
+        selectedWls.Clear();
+
+        // Registry, AppX, and CLI detection helpers
+        MethodInfo detectReg = _type.GetMethod("DetectRegistryApp", BindingFlags.Static | BindingFlags.NonPublic);
+        object[] regArgsOk = new object[] { sqlApp, null, new Func<string, string, string, string>((h, k, n) => n == "Edition" ? "Express Edition" : "17.0.1000.7") };
+        bool regOk = (bool)detectReg.Invoke(null, regArgsOk);
+        object[] regArgsDev = new object[] { sqlApp, null, new Func<string, string, string, string>((h, k, n) => n == "Edition" ? "Developer Edition" : "17.0.1000.7") };
+        bool regDev = (bool)detectReg.Invoke(null, regArgsDev);
+        Check(regOk && Equals(regArgsOk[1], "17.0.1000.7") && !regDev,
+            "DetectRegistryApp distinguishes SQL Server 2025 Express from Developer edition");
+
+        MethodInfo appxMatch = _type.GetMethod("AppAppxMatches", BindingFlags.Static | BindingFlags.NonPublic);
+        var claudeApp = catalogApps.First(a => Convert.ToString(a["id"]) == "claude_desktop");
+        var codexApp = catalogApps.First(a => Convert.ToString(a["id"]) == "codex_chatgpt_app");
+        Check((bool)appxMatch.Invoke(null, new object[] { claudeApp, "Claude" })
+            && (bool)appxMatch.Invoke(null, new object[] { codexApp, "OpenAI.Codex" })
+            && !(bool)appxMatch.Invoke(null, new object[] { claudeApp, "Microsoft.Paint" }),
+            "AppAppxMatches identifies Claude and ChatGPT/Codex Store packages");
+
+        string cmdTmp = Path.Combine(Path.GetTempPath(), "BlackwallCliDetect-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(cmdTmp);
+        try
+        {
+            File.WriteAllText(Path.Combine(cmdTmp, "claude.cmd"), "@echo off\r\n");
+            File.WriteAllBytes(Path.Combine(cmdTmp, "agy.exe"), new byte[0]);
+            MethodInfo detectCmd = _type.GetMethod("DetectCommandInDirs", BindingFlags.Static | BindingFlags.NonPublic);
+            string foundClaude = (string)detectCmd.Invoke(null, new object[] { "claude", new[] { cmdTmp } });
+            string foundAgy = (string)detectCmd.Invoke(null, new object[] { "agy", new[] { cmdTmp } });
+            string missingCodex = (string)detectCmd.Invoke(null, new object[] { "codex", new[] { cmdTmp } });
+            Check(foundClaude != null && foundClaude.EndsWith("claude.cmd") && foundAgy != null && foundAgy.EndsWith("agy.exe") && missingCodex == null,
+                "DetectCommandInDirs locates CLI executables and scripts inside isolated search directories");
+        }
+        finally { Directory.Delete(cmdTmp, true); }
+
+        string savedScope = (string)Field("_appCategoryScope");
+        string savedAppSearch = (string)Field("_appSearchText");
+        try
+        {
+            Func<string, FrameworkElement> darkCanvas = title => new Border
+            {
+                Background = (Brush)Field("BgApp"),
+                Padding = new Thickness(24),
+                Child = (UIElement)Call("BuildAppsView")
+            };
+            SetField("_appCategoryScope", "IA y Agentes");
+            SetField("_appSearchText", "");
+            Snapshot(directory, "native-apps-ia.png", 1200, 860, darkCanvas("ia"));
+            SetField("_appCategoryScope", "Desarrollo");
+            SetField("_appSearchText", "Visual Studio");
+            Snapshot(directory, "native-apps-vs.png", 1200, 860, darkCanvas("vs"));
+            SetField("_appCategoryScope", "Compresores y Utilidades");
+            SetField("_appSearchText", "");
+            Snapshot(directory, "native-apps-all.png", 1200, 860, darkCanvas("all"));
+            SetField("_appCategoryScope", "Desarrollo");
+            SetField("_appSearchText", "SQL");
+            Snapshot(directory, "native-apps-sql.png", 1200, 860, darkCanvas("sql"));
+        }
+        finally
+        {
+            SetField("_appCategoryScope", savedScope);
+            SetField("_appSearchText", savedAppSearch);
+            selectedWls.Clear();
+        }
     }
 
     private static void CheckParticles()
     {
         Type particleType = _type.Assembly.GetType("Blackwall.GraphiteNetwork", true);
-        var network = (FrameworkElement)Activator.CreateInstance(particleType);
+        Func<int, FrameworkElement> create = tier => (FrameworkElement)Activator.CreateInstance(particleType, Private, null, new object[] { tier }, null);
+        var network = create(2);
         Check(!network.IsHitTestVisible, "particle surface never captures clicks or wheel events");
+        var velocities = (Vector[])particleType.GetField("_velocities", Private).GetValue(network);
+        Check(velocities.All(v => Math.Abs(v.X) <= .02 && Math.Abs(v.Y) <= .02), "background drift stays within the reduced velocity range");
         var points = (Point[])particleType.GetField("_points", Private).GetValue(network);
         network.Measure(new Size(640, 400)); network.Arrange(new Rect(0, 0, 640, 400)); network.UpdateLayout();
-        Func<byte[]> render = () => { network.UpdateLayout(); var bitmap = new RenderTargetBitmap(640, 400, 96, 96, PixelFormats.Pbgra32); bitmap.Render(network); var bytes = new byte[640 * 400 * 4]; bitmap.CopyPixels(bytes, 640 * 4, 0); return bytes; };
+        var visualField = particleType.GetField("_visual", Private);
+        var visual = (DrawingVisual)visualField.GetValue(network);
+        Check(visual != null && visual.Drawing != null && RenderOptions.GetBitmapScalingMode(visual) == BitmapScalingMode.Linear,
+            "tier 2 plasma surface renders into a retained GPU DrawingVisual");
+        var orbs = (WriteableBitmap[])particleType.GetField("NightOrbs", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+        Check(orbs.Length == 3 && orbs.All(o => o.IsFrozen && o.PixelWidth == 64 && o.PixelHeight == 64),
+            "plasma star sprites are pre-rendered 64x64 frozen GPU textures");
+        Func<FrameworkElement, byte[]> renderOf = el => { el.UpdateLayout(); var bitmap = new RenderTargetBitmap(640, 400, 96, 96, PixelFormats.Pbgra32); bitmap.Render(el); var bytes = new byte[640 * 400 * 4]; bitmap.CopyPixels(bytes, 640 * 4, 0); return bytes; };
+        Func<byte[]> render = () => renderOf(network);
         byte[] idle = render();
+        particleType.GetMethod("Redraw", Private).Invoke(network, null);
+        Check(idle.SequenceEqual(render()) && (int)particleType.GetField("_fps", Private).GetValue(network) == 60 &&
+            ((byte[])particleType.GetField("_links", Private).GetValue(network)).Max() == 4, "tier 2 caps both ends of each link, targets smooth 60 fps and freezes twinkle when stopped");
+        foreach (int tier in new[] { 1, 0 })
+        {
+            var other = create(tier);
+            other.Measure(new Size(640, 400)); other.Arrange(new Rect(0, 0, 640, 400)); other.UpdateLayout();
+            byte[] pixels = renderOf(other);
+            Check(pixels.Any(p => p != 0), "tier " + tier + " draws GPU plasma stars");
+            if (tier == 1)
+            {
+                Check((int)particleType.GetField("_fps", Private).GetValue(other) == 20 &&
+                    ((byte[])particleType.GetField("_links", Private).GetValue(other)).Max() == 3, "tier 1 reduces cadence and link count");
+            }
+            else
+            {
+                particleType.GetMethod("SetRunning").Invoke(other, new object[] { true });
+                particleType.GetMethod("SetPointer").Invoke(other, new object[] { new Point(100, 100) });
+                Check(!(bool)particleType.GetProperty("Running").GetValue(other, null) && pixels.SequenceEqual(renderOf(other)), "tier 0 stays static without a rendering loop");
+                particleType.GetProperty("Dark").SetValue(other, false, null);
+                Check(!pixels.SequenceEqual(renderOf(other)), "the static plasma sky redraws on theme changes");
+            }
+        }
         particleType.GetMethod("SetPointer").Invoke(network, new object[] { (Point?)new Point(points[0].X * 640 + 8, points[0].Y * 400) });
         byte[] moved = render();
         Check(!idle.SequenceEqual(moved), "pointer proximity changes rendered particle positions");
@@ -2436,7 +3622,9 @@ internal static class NativeUiSelfCheck
         byte[] withoutLink = render();
         particleType.GetMethod("SetPointer").Invoke(network, new object[] { (Point?)new Point(288, 200) });
         byte[] withLink = render();
-        Check(Enumerable.Range(0, 9).Any(i => withoutLink[((199 + i / 3) * 640 + 223 + i % 3) * 4 + 3] != withLink[((199 + i / 3) * 640 + 223 + i % 3) * 4 + 3]), "cursor draws a connection to a nearby particle");
+        Check(Enumerable.Range(0, 9).Any(i => withoutLink[((199 + i / 3) * 640 + 223 + i % 3) * 4 + 3] != withLink[((199 + i / 3) * 640 + 223 + i % 3) * 4 + 3]), "cursor draws a plasma arc to a nearby star");
+        particleType.GetMethod("SetPointer").Invoke(network, new object[] { (Point?)new Point(401, 200) });
+        Check(withoutLink.SequenceEqual(render()), "the cursor leaves stars beyond its link and push radii untouched");
         Array.Copy(savedPoints, points, points.Length);
         Point before = points[0];
         particleType.GetMethod("SetPointer").Invoke(network, new object[] { (Point?)new Point(100, 100) });

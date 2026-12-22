@@ -40,7 +40,7 @@ internal static class NativeOtaCheck
     {
         Directory.CreateDirectory(folder);
         string source = Path.Combine(folder, "Host.cs");
-        File.WriteAllText(source, "using System; using System.IO; using System.Threading; using Blackwall; [assembly:System.Reflection.AssemblyVersion(\"" + version + ".0\")] class Host { static void Main(string[] args) { if(args.Length>0 && args[0]==\"--ota-install\") { Environment.ExitCode=OtaInstaller.Run(args); return; } if(args.Length>0 && args[0]==\"--ota-prepared\") { Environment.ExitCode=OtaInstaller.RunPrepared(args); return; } if(args.Length==2 && args[0]==\"--wait\") { for(int i=0;i<600 && !File.Exists(Path.Combine(args[1],\"finish\"));i++) Thread.Sleep(50); return; } if(args.Length==2 && args[0]==\"--parent\") { try { OtaInstaller.Start(args[1]).GetAwaiter().GetResult(); } catch { Environment.ExitCode=3; } return; } if(args.Length>0 && args[0]==\"--ota-health\") { " + (fail ? "Environment.ExitCode=4; return;" : "OtaInstaller.ReportHealthy(args); Thread.Sleep(4000);") + " } } }");
+        File.WriteAllText(source, "using System; using System.IO; using System.Threading; using Blackwall; [assembly:System.Reflection.AssemblyVersion(\"" + version + ".0\")] class Host { static void Main(string[] args) { OtaInstaller.TestRoot = @\"" + OtaInstaller.Root + "\"; if(args.Length>0 && args[0]==\"--ota-install\") { Environment.ExitCode=OtaInstaller.Run(args); return; } if(args.Length>0 && args[0]==\"--ota-prepared\") { Environment.ExitCode=OtaInstaller.RunPrepared(args); return; } if(args.Length==2 && args[0]==\"--wait\") { for(int i=0;i<600 && !File.Exists(Path.Combine(args[1],\"finish\"));i++) Thread.Sleep(50); return; } if(args.Length==2 && args[0]==\"--parent\") { try { OtaInstaller.Start(args[1]).GetAwaiter().GetResult(); } catch { Environment.ExitCode=3; } return; } if(args.Length>0 && args[0]==\"--ota-health\") { " + (fail ? "Environment.ExitCode=4; return;" : "OtaInstaller.ReportHealthy(args); Thread.Sleep(4000);") + " } } }");
         string compiler = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
         string arguments = "/nologo /target:exe /out:" + OtaInstaller.Quote(Path.Combine(folder, "Host.exe")) + " /r:System.Web.Extensions.dll /resource:" + OtaInstaller.Quote(Path.Combine(project, "test-public.xml")) + ",update-public-key.xml" + " /resource:" + OtaInstaller.Quote(Path.Combine(project, "padding.bin")) + ",padding" + " " + OtaInstaller.Quote(source) + " " + OtaInstaller.Quote(Path.Combine(project, "OtaUpdate.cs"));
         using (var process = Process.Start(new ProcessStartInfo(compiler, arguments) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true }))
@@ -62,8 +62,9 @@ internal static class NativeOtaCheck
             Check(parent.WaitForExit(15000) && parent.ExitCode == 0, "Parent hands off after the worker readiness handshake");
         }
         Wait(() => File.Exists(Path.Combine(stage, "result.txt")), "Updater result timeout");
-        string result = File.ReadAllText(Path.Combine(stage, "result.txt"));
+        string result = OtaInstaller.TryReadSignal(Path.Combine(stage, "result.txt")) ?? "";
         Check(result.StartsWith(healthy ? "OK:" : "ERROR:"), "Worker reports the real outcome: " + result);
+        using (var unlocked = OtaInstaller.AcquireStageLock(stage)) Check(unlocked != null, "Result is not published until the worker releases stage.lock");
         Check(OtaProtocol.HashFile(target) == (healthy ? OtaProtocol.HashFile(candidate) : previousHash), healthy ? "Signed test app replaces the copy and confirms health" : "Failed startup restores the previous test app");
         Check(Directory.GetFiles(targetFolder, healthy ? "*.previous.*" : "*.failed.*").Length == 1, "Recovery artifact is retained");
         if (healthy) Check(Directory.GetFiles(targetFolder, "*.lock").Length == 0, "A finished update leaves no lock files next to the executable");
@@ -81,7 +82,30 @@ internal static class NativeOtaCheck
             Check(parent.WaitForExit(15000), "Rejected handoff is bounded");
         }
         Wait(() => File.Exists(Path.Combine(stage, "result.txt")), "Rejected update result timeout");
-        Check(File.ReadAllText(Path.Combine(stage, "result.txt")).StartsWith("ERROR:") && OtaProtocol.HashFile(target) == original, cancel ? "Cancelled handoff never mutates the test installation" : "Worker rejects same-version replay before replacement");
+        Check((OtaInstaller.TryReadSignal(Path.Combine(stage, "result.txt")) ?? "").StartsWith("ERROR:") && OtaProtocol.HashFile(target) == original, cancel ? "Cancelled handoff never mutates the test installation" : "Worker rejects same-version replay before replacement");
+    }
+    private static void ConcurrentWorkers(string fixture, string candidate, RSACryptoServiceProvider rsa)
+    {
+        string target = Path.Combine(fixture, "old", "Host.exe"), stage = OtaInstaller.NewStage();
+        string token = Guid.NewGuid().ToString("N"), result = Path.Combine(stage, "result.txt");
+        File.Copy(candidate, Path.Combine(stage, "Blackwall.exe"));
+        File.WriteAllBytes(Path.Combine(stage, "update.json"), Sign(rsa, Payload(candidate, "1.3.1")));
+        File.WriteAllText(Path.Combine(stage, "cancelled"), "1");
+        using (var parent = Process.Start(new ProcessStartInfo(target, "--wait " + OtaInstaller.Quote(stage)) { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            string command = "--ota-install " + OtaInstaller.Quote(stage) + " " + parent.Id + " ";
+            using (var owner = Process.Start(new ProcessStartInfo(target, command + token) { UseShellExecute = false, CreateNoWindow = true }))
+            {
+                try
+                {
+                    Wait(() => OtaInstaller.TryReadSignal(Path.Combine(stage, "ready")) == token, "First worker readiness timeout");
+                    using (var second = Process.Start(new ProcessStartInfo(target, command + Guid.NewGuid().ToString("N")) { UseShellExecute = false, CreateNoWindow = true }))
+                        Check(second.WaitForExit(5000) && second.ExitCode != 0 && !owner.HasExited && !File.Exists(result), "Competing worker cannot publish a result while the first owns the stage");
+                }
+                finally { File.WriteAllText(Path.Combine(stage, "finish"), "1"); }
+                Check(owner.WaitForExit(10000) && owner.ExitCode != 0 && (OtaInstaller.TryReadSignal(result) ?? "").Contains("cancelada"), "Only the owner publishes its cancellation after releasing the stage");
+            }
+        }
     }
     private static void PreparedProcessUpdate(string fixture, string candidate, RSACryptoServiceProvider rsa, bool invalid, bool cancel)
     {
@@ -103,7 +127,7 @@ internal static class NativeOtaCheck
                 return;
             }
             Wait(() => File.Exists(Path.Combine(stage, "prepared-ready")) || helper.HasExited, "Prepared helper readiness timeout");
-            Check(!helper.HasExited && File.ReadAllText(Path.Combine(stage, "prepared-ready")) == token, "prepared helper verifies package before reporting readiness");
+            Check(!helper.HasExited && OtaInstaller.TryReadSignal(Path.Combine(stage, "prepared-ready")) == token, "prepared helper verifies package before reporting readiness");
             Check(!parent.HasExited && OtaProtocol.HashFile(target) == original, "original stays running and unchanged while handoff is prepared");
             if (cancel) File.WriteAllText(Path.Combine(stage, "cancelled"), "1");
             File.WriteAllText(Path.Combine(stage, "finish"), "1");
@@ -111,12 +135,13 @@ internal static class NativeOtaCheck
             if (cancel)
             {
                 Check(helper.ExitCode != 0 && OtaProtocol.HashFile(target) == original && !File.Exists(Path.Combine(stage, "result.txt")), "cancellation before replacement preserves the original executable");
+                Check(!File.Exists(Path.Combine(stage, "Blackwall.exe")) && !File.Exists(Path.Combine(stage, "update.json")), "cancelled prepared handoff cleans temporary staging files");
                 return;
             }
             Check(helper.ExitCode == 0, "verified helper launches installer after original exits");
         }
         Wait(() => File.Exists(Path.Combine(stage, "result.txt")), "Prepared worker result timeout");
-        Check(File.ReadAllText(Path.Combine(stage, "result.txt")).StartsWith("OK:") && OtaProtocol.HashFile(target) == OtaProtocol.HashFile(candidate), "prepared update installs verified candidate after the original exits");
+        Check((OtaInstaller.TryReadSignal(Path.Combine(stage, "result.txt")) ?? "").StartsWith("OK:") && OtaProtocol.HashFile(target) == OtaProtocol.HashFile(candidate), "prepared update installs verified candidate after the original exits");
     }
     private static void Recovery(string fixture)
     {
@@ -201,6 +226,7 @@ internal static class NativeOtaCheck
     }
     public static int Main(string[] args)
     {
+        string updates = null;
         try
         {
             if (args.Length == 4 && args[0] == "--network-fixture")
@@ -221,6 +247,8 @@ internal static class NativeOtaCheck
             if (args.Length == 2 && args[0] == "--recovery-process") { File.WriteAllText(args[1], OtaInstaller.RecoverInterrupted(Process.GetCurrentProcess().MainModule.FileName) ?? ""); return 0; }
             if (args.Length == 4 && args[0] == "--network") { Network(args[1], args[2], args[3]); Console.WriteLine("PASS: " + checks + " OTA HTTPS/Postman checks."); return 0; }
             string package = Path.GetFullPath(args[0]), project = Path.GetFullPath(args[1]), fixture = Path.GetFullPath(args[2]); Directory.CreateDirectory(fixture);
+            updates = Path.Combine(fixture, "updates-" + Guid.NewGuid().ToString("N"));
+            OtaInstaller.TestRoot = updates;
             byte[] envelope = File.ReadAllBytes(Path.Combine(package, "update.json"));
             var release = OtaProtocol.Verify(envelope, OtaProtocol.PublicKey());
             string payload = Path.Combine(package, "Blackwall.exe");
@@ -248,6 +276,54 @@ internal static class NativeOtaCheck
             OtaInstaller.CleanStage(cleanupStage);
             Check(!File.Exists(Path.Combine(cleanupStage, "update.json")) && File.Exists(Path.Combine(cleanupStage, "unknown-user-file.txt")), "cleanup deletes only known stage files and preserves unknown content");
             File.Delete(Path.Combine(cleanupStage, "unknown-user-file.txt")); Directory.Delete(cleanupStage);
+
+            // Cross-account elevation validation, target write probe, and orphan stage cleanup
+            OtaInstaller.EnsureSameInteractiveAccount(null, @"PC\Admin");
+            OtaInstaller.EnsureSameInteractiveAccount(@"PC\Admin", @"PC\Admin");
+            Check(true, "same account or missing session account passes OTA account check");
+            RejectWith(() => OtaInstaller.EnsureSameInteractiveAccount(@"PC\Usuario", @"PC\Admin"), ex => ex is InvalidOperationException && ex.Message.Contains("PC\\Usuario") && ex.Message.Contains("PC\\Admin"), "different elevated account is rejected before downloading OTA");
+            RejectWith(() => OtaInstaller.CheckStage(Path.Combine(Path.GetPathRoot(OtaInstaller.Root), "OtherProfile", "AppData", "Local", "Blackwall", "Updates", Guid.NewGuid().ToString("N"))), ex => ex is InvalidDataException && ex.Message.Contains("otra cuenta"), "stage belonging to another user profile is rejected with a clear message");
+
+            string writableDir = Path.Combine(fixture, "writable-check"); Directory.CreateDirectory(writableDir);
+            OtaInstaller.EnsureTargetWritable(Path.Combine(writableDir, "Blackwall.exe"));
+            Check(Directory.GetFiles(writableDir, ".blackwall-ota-write-test.*").Length == 0, "target write probe succeeds and removes its temporary file");
+            RejectWith(() => OtaInstaller.EnsureTargetWritable(Path.Combine(fixture, "does-not-exist", "Blackwall.exe")), ex => ex is IOException, "missing target directory fails write check clearly");
+            RejectWith(() => OtaInstaller.EnsureTargetWritable(Path.Combine(writableDir, "Blackwall.exe"), probe => { throw new UnauthorizedAccessException("denied"); }), ex => ex is UnauthorizedAccessException && ex.Message.Contains("permisos de escritura"), "existing target without write permissions fails with clear message");
+            RejectWith(() => OtaInstaller.EnsureTargetWritable(Path.Combine(writableDir, "Blackwall.exe"), probe => { throw new IOException("read-only media"); }), ex => ex is IOException && ex.Message.Contains("No se puede escribir"), "existing target write IO failure fails with clear message");
+
+            string isolatedUpdatesRoot = Path.Combine(fixture, "isolated-updates");
+            Directory.CreateDirectory(isolatedUpdatesRoot);
+            string orphanStage = Path.Combine(isolatedUpdatesRoot, Guid.NewGuid().ToString("N"));
+            string lockedOrphan = Path.Combine(isolatedUpdatesRoot, Guid.NewGuid().ToString("N"));
+            string activeStage = Path.Combine(isolatedUpdatesRoot, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(orphanStage);
+            Directory.CreateDirectory(lockedOrphan);
+            Directory.CreateDirectory(activeStage);
+            File.WriteAllText(Path.Combine(orphanStage, "update.json"), "old");
+            File.WriteAllText(Path.Combine(lockedOrphan, "update.json"), "locked");
+            File.WriteAllText(Path.Combine(lockedOrphan, "Blackwall.exe"), "payload");
+            File.WriteAllText(Path.Combine(activeStage, "update.json"), "active");
+            DateTime oldTime = DateTime.UtcNow.AddDays(-2);
+            Directory.SetLastWriteTimeUtc(orphanStage, oldTime);
+            Directory.SetLastWriteTimeUtc(lockedOrphan, oldTime);
+            Directory.SetLastWriteTimeUtc(activeStage, oldTime);
+            try
+            {
+                using (var stageLock = OtaInstaller.AcquireStageLock(lockedOrphan, isolatedUpdatesRoot))
+                {
+                    OtaInstaller.CleanOrphanStages(activeStage, TimeSpan.FromHours(24), isolatedUpdatesRoot);
+                }
+                Check(!Directory.Exists(orphanStage), "old unlocked orphan stage in isolated Updates root is cleaned automatically");
+                Check(Directory.Exists(activeStage) && File.Exists(Path.Combine(activeStage, "update.json")), "current stage is never removed by orphan cleanup");
+                Check(Directory.Exists(lockedOrphan) && File.Exists(Path.Combine(lockedOrphan, "update.json")) && File.Exists(Path.Combine(lockedOrphan, "Blackwall.exe")), "locked stage is skipped completely via stage.lock without partial deletion");
+                Check(!File.Exists(Path.Combine(lockedOrphan, OtaInstaller.StageLockFileName)), "stage.lock is automatically deleted when released");
+            }
+            finally
+            {
+                try { if (Directory.Exists(orphanStage)) OtaInstaller.CleanStage(orphanStage, isolatedUpdatesRoot); } catch { }
+                try { if (Directory.Exists(lockedOrphan)) OtaInstaller.CleanStage(lockedOrphan, isolatedUpdatesRoot); } catch { }
+                try { if (Directory.Exists(activeStage)) OtaInstaller.CleanStage(activeStage, isolatedUpdatesRoot); } catch { }
+            }
             using (var rsa = new RSACryptoServiceProvider(3072))
             {
                 rsa.PersistKeyInCsp = false;
@@ -268,6 +344,14 @@ internal static class NativeOtaCheck
                 string target = Path.Combine(fixture, "target.exe"); File.Copy(Path.Combine(hostFixture, "old", "Host.exe"), target); string original = OtaProtocol.HashFile(target);
                 Reject(() => OtaInstaller.Apply(payload, target, release, candidate => false), "Failed health check triggers rollback");
                 Check(OtaProtocol.HashFile(target) == original, "Rollback preserves the exact previous executable");
+                string unsafeTarget = Path.Combine(fixture, "bad-backup.exe");
+                File.Copy(target, unsafeTarget);
+                RejectWith(() => OtaInstaller.Apply(payload, unsafeTarget, release, candidate =>
+                {
+                    File.WriteAllText(Directory.GetFiles(fixture, "bad-backup.exe.previous.*").Single(), "changed");
+                    return false;
+                }), ex => ex is InvalidDataException && ex.Message.Contains("respaldo"), "Immediate rollback rejects a modified backup");
+                Check(OtaProtocol.HashFile(unsafeTarget) == release.Hash, "Modified backup never replaces the verified installation");
                 using (var locked = File.Open(target + ".ota.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) Reject(() => OtaInstaller.Apply(payload, target, release, candidate => true), "Concurrent installation is rejected");
                 Check(OtaProtocol.HashFile(target) == original, "Concurrency failure never changes the target");
                 using (var locked = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read)) Reject(() => OtaInstaller.Apply(payload, target, release, candidate => true), "Locked installation is not overwritten");
@@ -275,10 +359,13 @@ internal static class NativeOtaCheck
                 string staleBackup = target + ".previous." + Guid.NewGuid().ToString("N"), unrelated = target + ".previous.notas.txt", otherApp = Path.Combine(fixture, "other.exe.previous." + Guid.NewGuid().ToString("N"));
                 foreach (string file in new[] { staleBackup, unrelated, otherApp }) File.WriteAllText(file, "keep?");
                 Check(Directory.GetFiles(fixture, "target.exe.failed.*").Length == 1, "Fixture holds the rollback leftover before a successful update");
+                string pending = target + ".pending." + Guid.NewGuid().ToString("N"), recovery = target + ".recovery." + Guid.NewGuid().ToString("N");
+                File.WriteAllText(pending, "stale"); File.WriteAllText(recovery, "stale");
                 OtaInstaller.Apply(payload, target, release, candidate => true); Check(OtaProtocol.HashFile(target) == release.Hash, "Successful transaction installs the verified bytes");
                 Reject(() => OtaInstaller.Apply(payload, target, release, candidate => true), "Same-version reinstallation is rejected");
                 Check(Directory.GetFiles(fixture, "target.exe.previous.*").Count(f => Regex.IsMatch(f, @"\.previous\.[a-f0-9]{32}$")) == 1 && !File.Exists(staleBackup), "Successful transaction keeps only the newest previous backup");
                 Check(Directory.GetFiles(fixture, "target.exe.failed.*").Length == 0, "Successful transaction removes rollback leftovers");
+                Check(!File.Exists(pending) && !File.Exists(recovery), "Successful update removes stale pending and recovery copies");
                 Check(File.Exists(unrelated) && File.Exists(otherApp), "Cleanup never touches files that are not this executable's backups");
                 string kept = Directory.GetFiles(fixture, "target.exe.previous.*").First(f => Regex.IsMatch(f, @"\.previous\.[a-f0-9]{32}$"));
                 Check((File.GetAttributes(kept) & FileAttributes.Hidden) != 0 && (File.GetAttributes(target + ".ota-state.json") & FileAttributes.Hidden) != 0, "Backup and update state are hidden next to the executable");
@@ -286,6 +373,7 @@ internal static class NativeOtaCheck
                 Check(!File.Exists(target + ".ota.lock"), "The install lock disappears once the update finishes");
                 CompileHost(hostFixture, Path.Combine(hostFixture, "good"), "1.3.1", false);
                 CompileHost(hostFixture, Path.Combine(hostFixture, "bad"), "1.3.1", true);
+                ConcurrentWorkers(hostFixture, Path.Combine(hostFixture, "good", "Host.exe"), rsa);
                 ProcessUpdate(hostFixture, Path.Combine(hostFixture, "good", "Host.exe"), rsa, true);
                 ProcessUpdate(hostFixture, Path.Combine(hostFixture, "bad", "Host.exe"), rsa, false);
                 PreparedProcessUpdate(hostFixture, Path.Combine(hostFixture, "good", "Host.exe"), rsa, false, false);
@@ -297,5 +385,10 @@ internal static class NativeOtaCheck
             Console.WriteLine("PASS: " + checks + " OTA protocol, transaction and real subprocess checks (disposable copies only)."); return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("FAIL: " + ex); return 1; }
+        finally
+        {
+            OtaInstaller.TestRoot = null;
+            if (updates != null && Directory.Exists(updates)) Directory.Delete(updates, true);
+        }
     }
 }

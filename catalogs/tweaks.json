@@ -6,10 +6,10 @@
       "id": "desktop_disable_hibernation_full",
       "subcategory": "Esenciales",
       "title": "Desactivar Hibernación e Inicio Rápido en PC de Escritorio (Chris Titus)",
-      "description": "En equipos de sobremesa conectados a corriente, desactiva hiberfil.sys y el Inicio Rápido híbrido que suele acumular errores de drivers y uptime infinito.",
+      "description": "En equipos de sobremesa conectados a corriente, desactiva la hibernación y, con ella, el Inicio rápido híbrido: borra hiberfil.sys y cada apagado cierra Windows por completo.",
       "benefits": [
-        "Libera el 100% del archivo hiberfil.sys (hasta 32 GB en disco C:)",
-        "Garantiza reinicios limpios del kernel y drivers de GPU"
+        "Libera el espacio de hiberfil.sys (por defecto, alrededor del 40 % de la RAM)",
+        "Cada apagado cierra del todo el kernel y los drivers, como un reinicio"
       ],
       "riskLevel": "low",
       "riskWarning": null,
@@ -54,7 +54,7 @@
         }
       ],
       "shortTitle": "Desactivar hibernación",
-      "summary": "Elimina por completo el archivo hiberfil.sys liberando hasta 32 GB en tu SSD.",
+      "summary": "Desactiva la hibernación y el Inicio rápido y borra hiberfil.sys (alrededor del 40 % de tu RAM).",
       "affects": null,
       "requires": [
         "hibernation"
@@ -77,8 +77,8 @@
       "title": "Desactivar la telemetría de Windows",
       "description": "Agrupa lo que WinUtil hace en «Telemetry - Disable» con los tipos reversibles de Blackwall: directiva de datos de diagnóstico, servicio DiagTrack, ID de publicidad, experiencias personalizadas, envío de lo que escribes, dibujas o dictas, contactos para el teclado, encuestas de comentarios, seguimiento de apps y exclusión de telemetría de PowerShell. La variable de PowerShell puede requerir cerrar sesión para que los procesos nuevos la reciban. No cambia Defender (WinUtil sí lo hace).",
       "benefits": [
-        "Elimina escrituras constantes en segundo plano hacia servidores de telemetría",
-        "Reduce el uso de CPU, Red y Disco en reposo"
+        "Menos datos de diagnóstico, publicidad y escritura enviados a Microsoft",
+        "En Home y Pro Windows mantiene el nivel mínimo «Datos de diagnóstico requeridos»: el nivel 0 solo existe en Enterprise, Education y Server"
       ],
       "riskLevel": "low",
       "riskWarning": null,
@@ -323,7 +323,7 @@
         }
       ],
       "shortTitle": "Telemetría",
-      "summary": "Reduce datos de diagnóstico, publicidad, escritura, voz, encuestas y telemetría de PowerShell.",
+      "summary": "Reduce datos de diagnóstico, publicidad, escritura, voz, encuestas y telemetría de PowerShell (en Home y Pro queda el nivel requerido).",
       "affects": "El dictado en línea (Win+H) deja de funcionar.",
       "sources": [
         {
@@ -344,7 +344,13 @@
           "title": "Manage connections from Windows components to Microsoft services",
           "url": "https://learn.microsoft.com/en-us/windows/privacy/manage-connections-from-windows-operating-system-components-to-microsoft-services",
           "covers": [
-            "Policies\\Microsoft\\Windows\\DataCollection|AllowTelemetry"
+            "Policies\\Microsoft\\Windows\\DataCollection|AllowTelemetry",
+            "CurrentVersion\\AdvertisingInfo|AdvertisingInfo",
+            "HasAccepted",
+            "RestrictImplicitTextCollection",
+            "RestrictImplicitInkCollection",
+            "DoNotShowFeedbackNotifications",
+            "Start_TrackProgs"
           ]
         },
         {
@@ -369,35 +375,11 @@
           ]
         },
         {
-          "title": "Manage connections from Windows components to Microsoft services",
-          "url": "https://learn.microsoft.com/en-us/windows/privacy/manage-connections-from-windows-operating-system-components-to-microsoft-services",
-          "covers": [
-            "CurrentVersion\\AdvertisingInfo|AdvertisingInfo"
-          ]
-        },
-        {
           "title": "Policy CSP · Experience",
           "url": "https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-experience",
           "covers": [
             "DisableTailoredExperiencesWithDiagnosticData"
           ]
-        },
-        {
-          "covers": [
-            "HasAccepted",
-            "RestrictImplicitTextCollection",
-            "RestrictImplicitInkCollection"
-          ],
-          "title": "Manage connections from Windows components to Microsoft services",
-          "url": "https://learn.microsoft.com/en-us/windows/privacy/manage-connections-from-windows-operating-system-components-to-microsoft-services"
-        },
-        {
-          "covers": [
-            "DoNotShowFeedbackNotifications",
-            "Start_TrackProgs"
-          ],
-          "title": "Manage connections from Windows components to Microsoft services",
-          "url": "https://learn.microsoft.com/en-us/windows/privacy/manage-connections-from-windows-operating-system-components-to-microsoft-services"
         }
       ],
       "section": "winutil",
@@ -1018,7 +1000,7 @@
       "description": "WinUtil cambia 5 servicios. Blackwall aplica 3: Archivos sin conexión (CscService) deshabilitado, Mapas descargados (MapsBroker) y Servicio de almacenamiento (StorSvc) a manual. DiagTrack ya lo cubre «Telemetría». No se toca SharedAccess (Conexión compartida a Internet): deshabilitarlo rompe la zona con cobertura inalámbrica móvil.",
       "benefits": [],
       "riskLevel": "medium",
-      "riskWarning": "Si usas Archivos sin conexión en una red de empresa, no apliques este ajuste.",
+      "riskWarning": "Deshabilita Archivos sin conexión (CscService). Evítalo si sincronizas archivos de red. Mapas descargados (MapsBroker) y Almacenamiento (StorSvc) pasarán a inicio manual. RetailDemo no cambia.",
       "deviceScope": [
         "laptop",
         "desktop"
@@ -1155,8 +1137,8 @@
       "title": "Desactivar las capturas de pantalla de Windows Recall",
       "description": "Aplica la directiva oficial «Desactivar el guardado de instantáneas para Recall». Recall no guarda capturas de lo que ves en pantalla, y las que ya existían se borran.",
       "benefits": [
-        "Protección total contra capturas automáticas de pantalla de Windows Recall",
-        "Ahorra entre 300 MB y 800 MB de RAM en segundo plano"
+        "Recall deja de guardar capturas automáticas de tu pantalla",
+        "Solo cambia algo en equipos Copilot+ con Recall"
       ],
       "riskLevel": "low",
       "riskWarning": null,
@@ -3759,8 +3741,8 @@
       "title": "Acelerar Efectos Visuales del Escritorio Conservando Fuentes Nítidas (ClearType)",
       "description": "Desactiva las animaciones lentas al minimizar/maximizar ventanas y las transparencias acrílicas pesadas de la barra de tareas, pero conserva las fuentes suaves y vistas previas.",
       "benefits": [
-        "Navegación por carpetas y ventanas instantánea sin esperas de animación",
-        "Menor uso de VRAM por parte de Desktop Window Manager (dwm.exe)"
+        "Ventanas y carpetas sin esperar a las animaciones de minimizar y maximizar",
+        "Menos trabajo para Desktop Window Manager (dwm.exe)"
       ],
       "riskLevel": "medium",
       "riskWarning": "Desactiva las transparencias y animaciones de minimizado en favor de la máxima velocidad visual.",
@@ -3825,9 +3807,9 @@
           "value": 1
         }
       ],
-      "shortTitle": "Efectos visuales ultra ágiles",
+      "shortTitle": "Efectos visuales más rápidos",
       "summary": "Quita animaciones lentas y transparencias pesadas manteniendo fuentes nítidas y claras.",
-      "affects": "Desactiva efectos de desvanecimiento en favor de fluidez absoluta.",
+      "affects": "Desactiva animaciones y transparencias; las fuentes siguen nítidas.",
       "sources": [
         {
           "title": "SystemParametersInfo (Win32)",
@@ -3851,10 +3833,10 @@
       "id": "debloat_ceip_compat_telemetry",
       "subcategory": "Privacidad",
       "title": "Desactivar CompatTelRunner.exe y Programa de Mejora de Experiencia (CEIP)",
-      "description": "Bloquea el evaluador de compatibilidad de telemetría (CompatTelRunner) y el programa CEIP, famosos por causar picos del 100% de uso de disco y CPU sin previo aviso.",
+      "description": "Bloquea el evaluador de compatibilidad de telemetría (CompatTelRunner) y el programa CEIP, que de vez en cuando analizan el sistema en segundo plano y pueden causar picos de uso de disco y CPU.",
       "benefits": [
-        "Elimina por completo los tirones causados por CompatTelRunner.exe",
-        "Menor temperatura y consumo en portátiles y sobremesa"
+        "Evita los análisis periódicos de CompatTelRunner.exe en segundo plano",
+        "Menos actividad de disco y CPU en reposo"
       ],
       "riskLevel": "low",
       "riskWarning": null,
@@ -3870,7 +3852,7 @@
         "compattelrunner",
         "ceip",
         "telemetría",
-        "disco 100%",
+        "uso de disco",
         "cpu",
         "titus"
       ],
@@ -3918,7 +3900,7 @@
         }
       ],
       "shortTitle": "Frenar CompatTelRunner",
-      "summary": "Bloquea el proceso que escanea tus discos causando picos inesperados del 100% de uso.",
+      "summary": "Bloquea el análisis de compatibilidad que Windows ejecuta en segundo plano y que puede causar picos de uso de disco.",
       "affects": null,
       "sources": [
         {
@@ -4026,11 +4008,11 @@
     {
       "id": "debloat_services_manual_pack",
       "subcategory": "Servicios",
-      "title": "Pasar Servicios Secundarios de Windows a Inicio Manual (Pack Chris Titus)",
-      "description": "Configura servicios no críticos (Mapas descargados, Control Parental, Fax, Demo de Tienda, Biometría inactiva, Servicios Xbox y Windows Insider) en modo Manual para que no consuman RAM al iniciar el PC.",
+      "title": "Pasar Mapas descargados a manual y desactivar la demo de tienda (pack Chris Titus)",
+      "description": "Del pack de servicios de Chris Titus, solo dos no están ya así en Windows: Mapas descargados (MapsBroker, automático con retraso) pasa a manual y el modo demo de tienda (RetailDemo) se desactiva. Fax, Control parental, Teléfono, Cartera, Windows Insider y los servicios de Xbox ya vienen en manual y no se tocan; Revertir los deja también en manual por si una versión anterior los cambió.",
       "benefits": [
-        "Reduce drásticamente el consumo de RAM al encender Windows",
-        "100% seguro: si una app necesita un servicio, Windows lo inicia bajo demanda"
+        "Un servicio menos arrancando con Windows",
+        "Si una app de mapas lo necesita, Windows inicia MapsBroker bajo demanda"
       ],
       "riskLevel": "medium",
       "riskWarning": null,
@@ -4061,65 +4043,9 @@
         {
           "type": "reg_dword",
           "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\WpcMonSvc",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\Fax",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
           "key": "SYSTEM\\CurrentControlSet\\Services\\RetailDemo",
           "name": "Start",
           "value": 4
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\PhoneSvc",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\WalletService",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\wisvc",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\XblAuthManager",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\XblGameSave",
-          "name": "Start",
-          "value": 3
-        },
-        {
-          "type": "reg_dword",
-          "hive": "HKLM",
-          "key": "SYSTEM\\CurrentControlSet\\Services\\XboxNetApiSvc",
-          "name": "Start",
-          "value": 3
         },
         {
           "type": "service_stop",
@@ -4198,27 +4124,15 @@
           "value": 3
         }
       ],
-      "shortTitle": "Servicios a inicio manual",
-      "summary": "Pasa servicios secundarios (Mapas, Fax, Xbox inactivo) a manual: inician solo si se usan.",
+      "shortTitle": "Mapas a manual y sin demo de tienda",
+      "summary": "Pasa Mapas descargados a manual y desactiva la demo de tienda; el resto del pack ya es manual en Windows.",
       "affects": null,
       "sources": [
         {
           "title": "Guidance on disabling system services",
           "url": "https://learn.microsoft.com/en-us/windows-server/security/windows-services/security-guidelines-for-disabling-system-services-in-windows-server",
           "covers": [
-            "MapsBroker",
-            "PhoneSvc",
-            "WalletService",
-            "wisvc",
-            "XblAuthManager",
-            "XblGameSave"
-          ]
-        },
-        {
-          "title": "Optimizing Windows 10, version 2004 for a VDI role (archivado)",
-          "url": "https://learn.microsoft.com/en-us/previous-versions/windows-server/it-pro/windows-server-2019/remote/remote-desktop-services/rds-vdi-recommendations-2004",
-          "covers": [
-            "XboxNetApiSvc"
+            "MapsBroker"
           ]
         }
       ],
@@ -4229,13 +4143,13 @@
       "id": "debloat_sysmain_superfetch",
       "subcategory": "Servicios",
       "title": "Desactivar Servicio SysMain (Superfetch) en Unidades SSD / NVMe",
-      "description": "Detiene y deshabilita SysMain, un servicio pensado originalmente para discos duros mecánicos lentos que precarga archivos constantemente en RAM generando uso innecesario de disco en SSDs.",
+      "description": "Detiene y deshabilita SysMain, el servicio que precarga en RAM las apps que usas a menudo. Windows ya lo adapta a los SSD, así que en la mayoría de equipos la diferencia es pequeña; puede ayudar si ves a SysMain con uso de disco alto.",
       "benefits": [
-        "Elimina lecturas/escrituras constantes de fondo en tu SSD NVMe",
-        "Evita micro-tirones de memoria durante sesiones de juego"
+        "Menos lecturas de precarga en segundo plano",
+        "Útil sobre todo si el Administrador de tareas muestra a SysMain con mucho uso de disco"
       ],
       "riskLevel": "medium",
-      "riskWarning": null,
+      "riskWarning": "Las apps que usas a menudo pueden tardar un poco más en abrirse.",
       "deviceScope": [
         "laptop",
         "desktop"
@@ -4276,7 +4190,7 @@
         }
       ],
       "shortTitle": "Desactivar SysMain en SSD",
-      "summary": "Detiene la precarga de RAM innecesaria en discos SSD modernos alargando su vida útil.",
+      "summary": "Detiene la precarga de apps en RAM. En SSD la mejora suele ser pequeña y algunas apps pueden abrir algo más lento.",
       "affects": null,
       "requires": [
         "systemSsd"
@@ -4384,7 +4298,9 @@
         }
       ],
       "section": "ceito",
-      "group": "ceito"
+      "group": "ceito",
+      "retired": true,
+      "retiredReason": "Windows ya trae Registro remoto deshabilitado y los hosts de diagnóstico en manual: no cambiaba nada."
     },
     {
       "id": "debloat_windows_search_indexing",
@@ -4517,11 +4433,11 @@
     {
       "id": "debloat_bing_start_widgets",
       "subcategory": "Privacidad",
-      "title": "Desactivar Búsqueda Web de Bing en Menú Inicio, Noticias MSN y Widgets",
-      "description": "Hace que el buscador del menú Inicio busque exclusivamente archivos y programas locales al instante, sin consultar Bing ni cargar el panel de Widgets/Noticias.",
+      "title": "Quitar la búsqueda web de Bing del menú Inicio (no toca Widgets)",
+      "description": "Hace que el buscador del menú Inicio busque solo archivos y programas del equipo, sin sugerencias web de Bing, y desactiva las sugerencias y consejos de Windows. No toca Widgets: para ocultarlos usa «Ocultar Widgets».",
       "benefits": [
-        "El buscador de Windows responde de forma instantánea incluso con internet lento",
-        "Elimina el proceso Widgets.exe (WebView2) que consume hasta 350 MB de RAM"
+        "Lo que escribes en el menú Inicio no se envía a Bing",
+        "Resultados solo locales, sin sugerencias web mezcladas"
       ],
       "riskLevel": "low",
       "riskWarning": null,
@@ -4573,8 +4489,8 @@
           "value": 1
         }
       ],
-      "shortTitle": "Quitar Bing y Widgets",
-      "summary": "El menú Inicio buscará solo archivos locales sin cargar noticias MSN ni Widgets.exe.",
+      "shortTitle": "Quitar Bing del menú Inicio",
+      "summary": "El menú Inicio busca solo en tu equipo, sin Bing. No toca Widgets.",
       "affects": null,
       "sources": [
         {
@@ -4841,8 +4757,8 @@
       "title": "Desactivar Grabación Continua en Segundo Plano GameDVR",
       "description": "Desactiva la grabación continua de vídeo de Xbox GameDVR que codifica vídeo en segundo plano mientras juegas.",
       "benefits": [
-        "Mejora los FPS mínimos (1% Lows) y reduce la latencia de entrada (Input Lag)",
-        "Evita uso innecesario del codificador de vídeo de la tarjeta gráfica"
+        "Libera el codificador de vídeo de la GPU que usaba la grabación en segundo plano",
+        "Puede ayudar en equipos justos de GPU; en la mayoría la diferencia de FPS es pequeña"
       ],
       "riskLevel": "medium",
       "riskWarning": "Desactiva los clips de vídeo con Win+Alt+G en Xbox Game Bar. Los juegos de Xbox Game Pass seguirán funcionando con normalidad.",
@@ -4896,7 +4812,7 @@
         }
       ],
       "shortTitle": "Desactivar GameDVR",
-      "summary": "Detiene la grabación continua de vídeo en segundo plano aumentando tus FPS mínimos.",
+      "summary": "Detiene la grabación continua de vídeo en segundo plano de Xbox Game Bar.",
       "affects": "Desactiva clips con Win+Alt+G. Game Pass sigue funcionando normal.",
       "sources": [
         {
@@ -4976,8 +4892,8 @@
       "subcategory": "Juegos y entrada",
       "title": "Repetición de teclado rápida",
       "shortTitle": "Repetición de teclado rápida",
-      "summary": "Al mantener una tecla pulsada, empieza a repetirse antes y más rápido.",
-      "description": "Fija el retraso de repetición al mínimo (KeyboardDelay=0) y la velocidad al máximo (KeyboardSpeed=31), los mismos extremos que ofrece Panel de control › Teclado. Es una preferencia: no cambia la latencia del teclado.",
+      "summary": "Al mantener una tecla pulsada, empieza a repetirse antes.",
+      "description": "Fija el retraso de repetición al mínimo (KeyboardDelay=0), el mismo extremo que ofrece Panel de control › Teclado. La velocidad de repetición ya viene al máximo (31) en Windows y no se cambia. Es una preferencia: no cambia la latencia del teclado.",
       "benefits": [
         "Mismos valores que permite el Panel de control de Windows"
       ],
@@ -5004,13 +4920,6 @@
           "key": "Control Panel\\Keyboard",
           "name": "KeyboardDelay",
           "value": "0"
-        },
-        {
-          "type": "reg_sz",
-          "hive": "HKCU",
-          "key": "Control Panel\\Keyboard",
-          "name": "KeyboardSpeed",
-          "value": "31"
         }
       ],
       "undoOps": [
@@ -5034,8 +4943,7 @@
           "title": "SystemParametersInfo (Win32)",
           "url": "https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow",
           "covers": [
-            "KeyboardDelay|SPI_SETKEYBOARDDELAY",
-            "KeyboardSpeed|SPI_SETKEYBOARDSPEED"
+            "KeyboardDelay|SPI_SETKEYBOARDDELAY"
           ]
         }
       ],

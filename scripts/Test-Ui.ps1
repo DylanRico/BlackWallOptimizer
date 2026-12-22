@@ -7,7 +7,7 @@ $frameworkFolder = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $frameworkFolder 'csc.exe'
 New-Item -ItemType Directory -Path $outputFolder -Force | Out-Null
 
-$references = @('WPF\PresentationFramework.dll', 'WPF\PresentationCore.dll', 'WPF\WindowsBase.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.Management.dll') |
+$references = @('WPF\PresentationFramework.dll', 'WPF\PresentationCore.dll', 'WPF\WindowsBase.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.Management.dll', 'System.ServiceProcess.dll') |
     ForEach-Object { '/r:' + (Join-Path $frameworkFolder $_) }
 $previewExe = Join-Path $outputFolder 'Blackwall.preview.exe'
 & (Join-Path $PSScriptRoot 'Build-Preview.ps1') -OutputPath $previewExe

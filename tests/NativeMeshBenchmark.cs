@@ -107,9 +107,11 @@ internal static class NativeMeshBenchmark
                 points[i] = new Point(p.X / network.ActualWidth, p.Y / network.ActualHeight);
             }
             type.GetMethod("Redraw", Flags).Invoke(network, null);
-            var pixels = (int[])type.GetField("_buffer", Flags).GetValue(network);
-            var bytes = new byte[pixels.Length * sizeof(int)];
-            Buffer.BlockCopy(pixels, 0, bytes, 0, bytes.Length);
+            network.UpdateLayout();
+            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(600, 400, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(network);
+            var bytes = new byte[600 * 400 * 4];
+            rtb.CopyPixels(bytes, 600 * 4, 0);
             string hash;
             using (var sha = SHA256.Create()) hash = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
             bool matches = args.Length < 3 || hash == args[2];
